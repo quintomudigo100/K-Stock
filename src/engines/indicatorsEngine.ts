@@ -2,11 +2,11 @@ import { ATR, BollingerBands, EMA, MACD, RSI, SMA, VWAP } from 'technicalindicat
 import type { OhlcvCandle, TechnicalAnalysisSummary, Timeframe } from '../types/exchange';
 
 const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  '1s': 1,
   '1m': 60,
   '5m': 300,
   '15m': 900,
   '1h': 3600,
-  '4h': 14400,
   '1D': 86400,
 };
 
@@ -41,7 +41,7 @@ export function generateMarketCandles(
 
   for (let i = 0; i < count; i++) {
     const time = alignedEnd - (count - 1 - i) * stepSec;
-    const volatility = currentPrice * (timeframe === '1D' ? 0.022 : timeframe === '4h' ? 0.014 : 0.008);
+    const volatility = currentPrice * (timeframe === '1D' ? 0.022 : timeframe === '1h' ? 0.012 : timeframe === '1s' ? 0.0025 : 0.008);
     const wave = Math.sin(i * 0.24) * volatility * 0.55;
     const shock = (nextRand() - 0.48) * volatility;
     const open = price;

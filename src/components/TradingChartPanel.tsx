@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import gsap from 'gsap';
 import {
   CandlestickSeries,
   ColorType,
@@ -7,12 +8,27 @@ import {
   HistogramSeries,
   LineSeries,
   type IChartApi,
+  type ISeriesApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Maximize2, Minimize2, Minus, Slash, Trash2, TrendingUp } from 'lucide-react';
-import { computeTechnicalIndicators, generateMarketCandles } from '../engines/indicatorsEngine';
-import type { CompanyStock, Timeframe } from '../types/exchange';
+import { applyTradeToCandleSeries, buildRealTimeCandlesFromTrades } from '../engines/candleGenerator';
+import { ChartAnimationController } from '../engines/chartAnimationController';
+import { computeTechnicalIndicators } from '../engines/indicatorsEngine';
+import { buildIndexedOrderbook } from '../engines/orderbookSync';
+import { tradingEventBus } from '../engines/tradingEventBus';
+import type {
+  ClobOrder,
+  CompanyStock,
+  NewTradeEvent,
+  OhlcvCandle,
+  TechnicalAnalysisSummary,
+  Timeframe,
+  TradeExecution,
+} from '../types/exchange';
 import { formatKsh } from '../utils/formatters';
+import { ChartD3Overlay } from './ChartD3Overlay';
+import { ChartTradeMarkersOverlay } from './ChartTradeMarkersOverlay';
 
 type DrawingTool = 'cursor' | 'trendline' | 'horizontal' | 'fibonacci';
 
@@ -29,17 +45,43 @@ interface TradingChartPanelProps {
   company: CompanyStock;
   timeframe: Timeframe;
   onTimeframeChange: (tf: Timeframe) => void;
+  trades?: TradeExecution[];
+  orders?: ClobOrder[];
 }
 
-const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1D'];
+const TIMEFRAMES: Timeframe[] = ['1s', '1m', '5m', '15m', '1h', '1D'];
 
 export function TradingChartPanel({
   company,
   timeframe,
   onTimeframeChange,
+  trades = [],
+  orders = [],
 }: TradingChartPanelProps) {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const chartViewportRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
+
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const smaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const emaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const vwapSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const bbUpperRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const bbLowerRef = useRef<ISeriesApi<'Line'> | null>(null);
+
+  const animationControllerRef = useRef<ChartAnimationController | null>(null);
+  if (!animationControllerRef.current) {
+    animationControllerRef.current = new ChartAnimationController();
+  }
+
+  const candlesRef = useRef<OhlcvCandle[]>([]);
+  const liveTicksRef = useRef<NewTradeEvent[]>([]);
+  const seenTradeIdsRef = useRef<Set<string>>(new Set());
+  const latestTradesPropRef = useRef<TradeExecution[]>(trades);
+  latestTradesPropRef.current = trades;
+  const companyRef = useRef<CompanyStock>(company);
+  companyRef.current = company;
 
   const [showSma, setShowSma] = useState(true);
   const [showEma, setShowEma] = useState(false);
@@ -48,22 +90,179 @@ export function TradingChartPanel({
   const [subPane, setSubPane] = useState<'none' | 'rsi' | 'macd'>('rsi');
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const [latestCandle, setLatestCandle] = useState<OhlcvCandle | null>(null);
+  const [animatedPrice, setAnimatedPrice] = useState<number>(company.currentPrice);
+  const [priceBounds, setPriceBounds] = useState<{ min: number; max: number }>({
+    min: company.currentPrice * 0.96,
+    max: company.currentPrice * 1.04,
+  });
+  const [summary, setSummary] = useState<TechnicalAnalysisSummary>(() =>
+    computeTechnicalIndicators(
+      buildRealTimeCandlesFromTrades({
+        symbol: company.symbol,
+        timeframe,
+        currentPrice: company.currentPrice,
+        prevPrice24h: company.prevPrice24h,
+        trades,
+      }),
+    ).summary,
+  );
+  const [pulseEvent, setPulseEvent] = useState<{
+    id: string;
+    side: 'BUY' | 'SELL';
+    isLarge: boolean;
+  } | null>(null);
+
   // Interactive Chart Drawing State (Trendlines, Horizontal S/R, Fibonacci Retracement)
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [drawings, setDrawings] = useState<DrawnObject[]>([]);
   const [draftDrawing, setDraftDrawing] = useState<DrawnObject | null>(null);
 
-  const candles = useMemo(
-    () => generateMarketCandles(company.symbol, company.currentPrice, company.prevPrice24h, timeframe, 120),
-    [company.symbol, company.currentPrice, company.prevPrice24h, timeframe],
+  // B+Tree & Heap-synchronized Orderbook Pressure + Heatmap Bands
+  const indexedOrderbook = useMemo(
+    () => buildIndexedOrderbook(company.symbol, orders),
+    [company.symbol, orders],
   );
 
-  const indicators = useMemo(() => computeTechnicalIndicators(candles), [candles]);
-  const latestCandle = candles[candles.length - 1];
+  const syncPriceBoundsFromCandles = useCallback((list: OhlcvCandle[]) => {
+    if (list.length === 0) return;
+    const windowCandles = list.slice(-48);
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < windowCandles.length; i++) {
+      if (windowCandles[i].low < min) min = windowCandles[i].low;
+      if (windowCandles[i].high > max) max = windowCandles[i].high;
+    }
+    if (Number.isFinite(min) && Number.isFinite(max)) {
+      const pad = Math.max(0.25, (max - min) * 0.12);
+      setPriceBounds({ min: min - pad, max: max + pad });
+    }
+  }, []);
 
+  const applyRealTimeTrade = useCallback(
+    (tradeEvent: NewTradeEvent) => {
+      const candleSeries = candleSeriesRef.current;
+      const volumeSeries = volumeSeriesRef.current;
+      const controller = animationControllerRef.current;
+      if (!candleSeries || !volumeSeries || !controller) return;
+
+      if (candlesRef.current.length === 0) {
+        candlesRef.current = buildRealTimeCandlesFromTrades({
+          symbol: companyRef.current.symbol,
+          timeframe,
+          currentPrice: companyRef.current.currentPrice,
+          prevPrice24h: companyRef.current.prevPrice24h,
+          trades: latestTradesPropRef.current,
+          liveTicks: liveTicksRef.current,
+        });
+      }
+
+      const mutation = applyTradeToCandleSeries(candlesRef.current, tradeEvent, timeframe);
+      candlesRef.current = mutation.candles;
+      setLatestCandle(mutation.updatedCandle);
+      syncPriceBoundsFromCandles(mutation.candles);
+
+      const nextInd = computeTechnicalIndicators(mutation.candles);
+      setSummary(nextInd.summary);
+
+      // Update technical overlay tail points incrementally without full teardown
+      const lastSma = nextInd.sma20[nextInd.sma20.length - 1];
+      if (smaSeriesRef.current && lastSma) {
+        smaSeriesRef.current.update({ time: lastSma.time as UTCTimestamp, value: lastSma.value });
+      }
+      const lastEma = nextInd.ema12[nextInd.ema12.length - 1];
+      if (emaSeriesRef.current && lastEma) {
+        emaSeriesRef.current.update({ time: lastEma.time as UTCTimestamp, value: lastEma.value });
+      }
+      const lastVwap = nextInd.vwap[nextInd.vwap.length - 1];
+      if (vwapSeriesRef.current && lastVwap) {
+        vwapSeriesRef.current.update({ time: lastVwap.time as UTCTimestamp, value: lastVwap.value });
+      }
+      const lastBbUp = nextInd.bbUpper[nextInd.bbUpper.length - 1];
+      const lastBbLow = nextInd.bbLower[nextInd.bbLower.length - 1];
+      if (bbUpperRef.current && lastBbUp) {
+        bbUpperRef.current.update({ time: lastBbUp.time as UTCTimestamp, value: lastBbUp.value });
+      }
+      if (bbLowerRef.current && lastBbLow) {
+        bbLowerRef.current.update({ time: lastBbLow.time as UTCTimestamp, value: lastBbLow.value });
+      }
+
+      const totalKsh = tradeEvent.totalKsh ?? tradeEvent.price * tradeEvent.quantity;
+      const isLargeOrder = totalKsh >= 50_000;
+
+      controller.animateCandleUpdate({
+        candleSeries,
+        volumeSeries,
+        targetCandle: mutation.updatedCandle,
+        isNewCandle: mutation.isNewCandle,
+        side: tradeEvent.side,
+        isLargeOrder,
+        onPriceFrame: (px) => setAnimatedPrice(px),
+        onNewCandleBorn: (bornSide) => {
+          const vp = chartViewportRef.current;
+          const reducedMotion =
+            typeof window !== 'undefined' &&
+            window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+          if (vp && !reducedMotion) {
+            gsap.fromTo(
+              vp,
+              {
+                boxShadow:
+                  bornSide === 'BUY'
+                    ? 'inset 0 0 0 1px rgba(16, 185, 129, 0.5)'
+                    : 'inset 0 0 0 1px rgba(244, 63, 94, 0.5)',
+              },
+              {
+                boxShadow: 'inset 0 0 0 1px rgba(30, 38, 51, 0)',
+                duration: 0.65,
+                ease: 'power2.out',
+              },
+            );
+          }
+        },
+        onVolumePulse: (pulseSide, large) => {
+          setPulseEvent({
+            id: `pulse-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            side: pulseSide,
+            isLarge: large,
+          });
+        },
+      });
+    },
+    [timeframe, syncPriceBoundsFromCandles],
+  );
+
+  // Persistent TradingView Lightweight Chart Lifecycle (never tears down on live trades/price ticks)
   useEffect(() => {
     const container = chartContainerRef.current;
     if (!container) return;
+
+    const initialCandles = buildRealTimeCandlesFromTrades({
+      symbol: companyRef.current.symbol,
+      timeframe,
+      currentPrice: companyRef.current.currentPrice,
+      prevPrice24h: companyRef.current.prevPrice24h,
+      trades: latestTradesPropRef.current,
+      liveTicks: liveTicksRef.current,
+      baselineCount: 96,
+    });
+
+    // Seed known trade IDs for this symbol so we only animate truly incoming trades
+    const initialIds = new Set<string>();
+    for (const trd of latestTradesPropRef.current) {
+      if (trd.symbol === companyRef.current.symbol) {
+        initialIds.add(trd.id);
+      }
+    }
+    seenTradeIdsRef.current = initialIds;
+
+    candlesRef.current = initialCandles;
+    const ind = computeTechnicalIndicators(initialCandles);
+    const tail = initialCandles[initialCandles.length - 1] ?? null;
+    setLatestCandle(tail);
+    setAnimatedPrice(tail?.close ?? companyRef.current.currentPrice);
+    setSummary(ind.summary);
+    syncPriceBoundsFromCandles(initialCandles);
 
     const chart = createChart(container, {
       layout: {
@@ -87,7 +286,7 @@ export function TradingChartPanel({
       timeScale: {
         borderColor: '#1E2633',
         timeVisible: true,
-        secondsVisible: false,
+        secondsVisible: timeframe === '1s',
       },
       width: container.clientWidth,
       height: isFullscreen ? 500 : 380,
@@ -102,9 +301,10 @@ export function TradingChartPanel({
       wickUpColor: '#10B981',
       wickDownColor: '#EF4444',
     });
+    candleSeriesRef.current = candleSeries;
 
     candleSeries.setData(
-      candles.map((c) => ({
+      initialCandles.map((c) => ({
         time: c.time as UTCTimestamp,
         open: c.open,
         high: c.high,
@@ -117,14 +317,15 @@ export function TradingChartPanel({
       priceFormat: { type: 'volume' },
       priceScaleId: '',
     });
+    volumeSeriesRef.current = volumeSeries;
     volumeSeries.priceScale().applyOptions({
       scaleMargins: { top: 0.82, bottom: 0 },
     });
     volumeSeries.setData(
-      candles.map((c) => ({
+      initialCandles.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.volume,
-        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.28)',
+        color: c.close >= c.open ? 'rgba(16, 185, 129, 0.30)' : 'rgba(239, 68, 68, 0.30)',
       })),
     );
 
@@ -134,7 +335,10 @@ export function TradingChartPanel({
         lineWidth: 1,
         priceLineVisible: false,
       });
-      smaSeries.setData(indicators.sma20.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      smaSeriesRef.current = smaSeries;
+      smaSeries.setData(ind.sma20.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    } else {
+      smaSeriesRef.current = null;
     }
 
     if (showEma) {
@@ -143,7 +347,10 @@ export function TradingChartPanel({
         lineWidth: 1,
         priceLineVisible: false,
       });
-      emaSeries.setData(indicators.ema12.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      emaSeriesRef.current = emaSeries;
+      emaSeries.setData(ind.ema12.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    } else {
+      emaSeriesRef.current = null;
     }
 
     if (showVwap) {
@@ -152,7 +359,10 @@ export function TradingChartPanel({
         lineWidth: 1,
         priceLineVisible: false,
       });
-      vwapSeries.setData(indicators.vwap.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      vwapSeriesRef.current = vwapSeries;
+      vwapSeries.setData(ind.vwap.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    } else {
+      vwapSeriesRef.current = null;
     }
 
     if (showBollinger) {
@@ -168,10 +378,16 @@ export function TradingChartPanel({
         lineStyle: 2,
         priceLineVisible: false,
       });
-      bbUp.setData(indicators.bbUpper.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
-      bbLow.setData(indicators.bbLower.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      bbUpperRef.current = bbUp;
+      bbLowerRef.current = bbLow;
+      bbUp.setData(ind.bbUpper.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      bbLow.setData(ind.bbLower.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    } else {
+      bbUpperRef.current = null;
+      bbLowerRef.current = null;
     }
 
+    animationControllerRef.current?.seedCurrentCandle(tail);
     chart.timeScale().fitContent();
 
     const observer = new ResizeObserver(() => {
@@ -183,10 +399,107 @@ export function TradingChartPanel({
 
     return () => {
       observer.disconnect();
+      animationControllerRef.current?.kill();
       chart.remove();
       chartRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+      smaSeriesRef.current = null;
+      emaSeriesRef.current = null;
+      vwapSeriesRef.current = null;
+      bbUpperRef.current = null;
+      bbLowerRef.current = null;
     };
-  }, [candles, indicators, showSma, showEma, showBollinger, showVwap, isFullscreen]);
+  }, [
+    company.symbol,
+    timeframe,
+    isFullscreen,
+    showSma,
+    showEma,
+    showBollinger,
+    showVwap,
+    syncPriceBoundsFromCandles,
+  ]);
+
+  // Real-time NEW_TRADE event stream subscription
+  useEffect(() => {
+    const unsub = tradingEventBus.subscribe((ev) => {
+      if (ev.topic !== 'NEW_TRADE' || ev.symbol !== company.symbol) return;
+      const p = ev.payload ?? {};
+      const tradeObj = (p.trade as NewTradeEvent | undefined) ?? undefined;
+      const price = Number(tradeObj?.price ?? p.price ?? 0);
+      const quantity = Number(tradeObj?.quantity ?? p.quantity ?? 0);
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+        return;
+      }
+
+      const tradeId = String(tradeObj?.tradeId ?? p.tradeId ?? ev.id);
+      if (seenTradeIdsRef.current.has(tradeId)) return;
+      seenTradeIdsRef.current.add(tradeId);
+
+      const sideRaw = String(tradeObj?.side ?? p.side ?? 'BUY').toUpperCase();
+      const normalized: NewTradeEvent = {
+        event: 'NEW_TRADE',
+        symbol: company.symbol,
+        price,
+        quantity,
+        side: sideRaw === 'SELL' ? 'SELL' : 'BUY',
+        timestamp: Number(tradeObj?.timestamp ?? p.timestamp ?? Date.now()),
+        source: tradeObj?.source,
+        totalKsh: Number(tradeObj?.totalKsh ?? p.totalKsh ?? price * quantity),
+        tradeId,
+      };
+
+      liveTicksRef.current = [...liveTicksRef.current.slice(-240), normalized];
+      applyRealTimeTrade(normalized);
+    });
+    return unsub;
+  }, [company.symbol, timeframe, applyRealTimeTrade]);
+
+  // Sync incoming counterparty trades from Firestore snapshots cleanly into live candles
+  useEffect(() => {
+    const incomingForSymbol = trades
+      .filter((t) => t.symbol === company.symbol && !seenTradeIdsRef.current.has(t.id))
+      .sort((a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0));
+
+    if (incomingForSymbol.length === 0) return;
+
+    for (const trd of incomingForSymbol) {
+      seenTradeIdsRef.current.add(trd.id);
+      const tradeEvent: NewTradeEvent = {
+        event: 'NEW_TRADE',
+        symbol: trd.symbol,
+        price: trd.price,
+        quantity: trd.quantity,
+        side: trd.side === 'sell' ? 'SELL' : 'BUY',
+        timestamp: Date.parse(trd.createdAt) || Date.now(),
+        source: trd.executionType === 'AMM' ? 'liquidity' : 'matching',
+        totalKsh: trd.totalKsh,
+        tradeId: trd.id,
+      };
+      liveTicksRef.current = [...liveTicksRef.current.slice(-240), tradeEvent];
+      applyRealTimeTrade(tradeEvent);
+    }
+  }, [trades, company.symbol, applyRealTimeTrade]);
+
+  // Keep candle close synchronized if liquidity pool deposit/withdrawal updates spot price directly
+  useEffect(() => {
+    const tail = candlesRef.current[candlesRef.current.length - 1];
+    if (!tail || company.currentPrice <= 0) return;
+    if (Math.abs(tail.close - company.currentPrice) <= 0.01) return;
+
+    const syntheticTick: NewTradeEvent = {
+      event: 'NEW_TRADE',
+      symbol: company.symbol,
+      price: company.currentPrice,
+      quantity: 0.0001,
+      side: company.currentPrice >= tail.close ? 'BUY' : 'SELL',
+      timestamp: Date.now(),
+      source: 'liquidity',
+      totalKsh: 0,
+    };
+    applyRealTimeTrade(syntheticTick);
+  }, [company.currentPrice, company.symbol, applyRealTimeTrade]);
 
   // SVG Drawing Overlay pointer handlers
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -209,7 +522,11 @@ export function TradingChartPanel({
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    setDraftDrawing({ ...draftDrawing, x2: x, y2: draftDrawing.tool === 'horizontal' ? draftDrawing.y1 : y });
+    setDraftDrawing({
+      ...draftDrawing,
+      x2: x,
+      y2: draftDrawing.tool === 'horizontal' ? draftDrawing.y1 : y,
+    });
   };
 
   const handlePointerUp = () => {
@@ -237,7 +554,6 @@ export function TradingChartPanel({
         </g>
       );
     }
-    // Fibonacci Retracement
     const levels = [0, 0.236, 0.382, 0.5, 0.618, 1];
     const minX = Math.min(d.x1, d.x2);
     const maxX = Math.max(d.x1, d.x2);
@@ -257,8 +573,6 @@ export function TradingChartPanel({
       </g>
     );
   };
-
-  const { summary } = indicators;
 
   return (
     <div
@@ -378,32 +692,63 @@ export function TradingChartPanel({
         </div>
       </div>
 
-      {/* OHLCV Readout Strip */}
+      {/* Real-Time Animated OHLCV Readout Strip */}
       {latestCandle && (
-        <div className="flex flex-wrap items-center gap-4 px-4 py-1.5 text-xs font-mono text-slate-400 border-b border-[#1E2633]/60 bg-[#0D1117]">
+        <div className="flex flex-wrap items-center gap-4 px-4 py-1.5 text-xs font-mono tabular-nums text-slate-400 border-b border-[#1E2633]/60 bg-[#0D1117]">
           <span>O {latestCandle.open.toFixed(2)}</span>
           <span>H {latestCandle.high.toFixed(2)}</span>
           <span>L {latestCandle.low.toFixed(2)}</span>
-          <span className={latestCandle.close >= latestCandle.open ? 'text-emerald-400' : 'text-rose-400'}>
-            C {latestCandle.close.toFixed(2)}
+          <span className={animatedPrice >= latestCandle.open ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+            C {animatedPrice.toFixed(2)}
           </span>
           <span>Vol {latestCandle.volume.toLocaleString()}</span>
+          <span
+            className={`ml-auto ${
+              indexedOrderbook.dominance === 'buyer'
+                ? 'text-emerald-400'
+                : indexedOrderbook.dominance === 'seller'
+                  ? 'text-rose-400'
+                  : 'text-slate-400'
+            }`}
+          >
+            {indexedOrderbook.dominance === 'buyer'
+              ? `Buyers ${indexedOrderbook.buyPressurePct.toFixed(0)}%`
+              : indexedOrderbook.dominance === 'seller'
+                ? `Sellers ${indexedOrderbook.sellPressurePct.toFixed(0)}%`
+                : 'Balanced Book'}
+          </span>
           {activeTool !== 'cursor' && (
-            <span className="text-amber-400 ml-auto">
+            <span className="text-amber-400">
               Drawing active: drag on chart ({activeTool})
             </span>
           )}
         </div>
       )}
 
-      {/* Main Candlestick Viewport + Interactive Drawing Canvas */}
-      <div className="relative w-full overflow-hidden">
+      {/* Main Candlestick Viewport + D3 Heatmap + Canvas Sparks/Framer Markers + Drawing Canvas */}
+      <div ref={chartViewportRef} className="relative w-full overflow-hidden">
         <div ref={chartContainerRef} className="w-full" />
+
+        <ChartD3Overlay
+          heatmapBands={indexedOrderbook.heatmapBands}
+          minPrice={priceBounds.min}
+          maxPrice={priceBounds.max}
+          buyPressurePct={indexedOrderbook.buyPressurePct}
+          sellPressurePct={indexedOrderbook.sellPressurePct}
+          dominance={indexedOrderbook.dominance}
+        />
+
+        <ChartTradeMarkersOverlay
+          symbol={company.symbol}
+          latestCandleBullish={latestCandle ? latestCandle.close >= latestCandle.open : true}
+          pulseEvent={pulseEvent}
+        />
+
         <svg
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          className={`absolute inset-0 w-full h-full ${
+          className={`absolute inset-0 z-30 w-full h-full ${
             activeTool === 'cursor' ? 'pointer-events-none' : 'cursor-crosshair pointer-events-auto'
           }`}
         >
@@ -414,7 +759,7 @@ export function TradingChartPanel({
 
       {/* Oscillator Sub-pane (RSI 14 or MACD) */}
       {subPane !== 'none' && (
-        <div className="px-4 py-2.5 border-t border-[#1E2633] bg-[#0D1117] flex items-center justify-between gap-4 text-xs font-mono">
+        <div className="px-4 py-2.5 border-t border-[#1E2633] bg-[#0D1117] flex items-center justify-between gap-4 text-xs font-mono tabular-nums">
           {subPane === 'rsi' ? (
             <>
               <div className="flex items-center gap-3">
@@ -455,8 +800,8 @@ export function TradingChartPanel({
         </div>
       )}
 
-      {/* AI Market Analysis Strip */}
-      <div className="px-4 py-3 border-t border-[#1E2633] bg-[#0B0F15] grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+      {/* Market Analysis Strip */}
+      <div className="px-4 py-3 border-t border-[#1E2633] bg-[#0B0F15] grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs tabular-nums">
         <div>
           <div className="text-slate-500">Market Regime</div>
           <div

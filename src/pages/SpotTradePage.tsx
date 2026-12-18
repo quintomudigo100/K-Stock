@@ -16,6 +16,7 @@ import { TradingChartPanel } from '../components/TradingChartPanel';
 import { TradingParticlesLayer } from '../components/TradingParticlesLayer';
 import { TradingWebGLLayer } from '../components/TradingWebGLLayer';
 import { getSpotPricingFromDex } from '../engines/clobEngine';
+import { buildIndexedOrderbook } from '../engines/orderbookSync';
 import { tradingAudioEngine } from '../engines/tradingAudioEngine';
 import { tradingEventBus } from '../engines/tradingEventBus';
 import { tradingWorkerClient } from '../engines/tradingWorkerClient';
@@ -72,6 +73,11 @@ export function SpotTradePage() {
           )
         : null,
     [company, activePool],
+  );
+
+  const indexedBook = useMemo(
+    () => (company ? buildIndexedOrderbook(company.symbol, orders) : null),
+    [company, orders],
   );
 
   const [side, setSide] = useState<OrderSide>('buy');
@@ -615,6 +621,8 @@ export function SpotTradePage() {
                 company={company}
                 timeframe={timeframe}
                 onTimeframeChange={setTimeframe}
+                trades={trades}
+                orders={orders}
               />
 
               {/* Bottom Panel: Buy/Sell Order Entry + Open Orders */}
@@ -911,9 +919,28 @@ export function SpotTradePage() {
               >
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="text-sm font-semibold text-white">Orderbook</h3>
-                  <span className="text-xs font-mono text-slate-500">
-                    {activePool ? 'CLOB + DEX Pool' : 'CLOB + Spot Desk'}
-                  </span>
+                  <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                    {indexedBook && (
+                      <span
+                        className={
+                          indexedBook.dominance === 'buyer'
+                            ? 'text-emerald-400'
+                            : indexedBook.dominance === 'seller'
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                        }
+                      >
+                        {indexedBook.dominance === 'buyer'
+                          ? `Buy ${indexedBook.buyPressurePct.toFixed(0)}%`
+                          : indexedBook.dominance === 'seller'
+                            ? `Sell ${indexedBook.sellPressurePct.toFixed(0)}%`
+                            : '50/50'}
+                      </span>
+                    )}
+                    <span className="text-slate-500">
+                      {activePool ? 'CLOB + DEX' : 'CLOB Desk'}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Bid / Ask Depth Imbalance Bar (GSAP animated) */}

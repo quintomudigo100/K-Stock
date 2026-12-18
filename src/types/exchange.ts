@@ -24,7 +24,7 @@ export type EscrowProviderStatus = 'pending' | 'approved' | 'rejected' | 'paused
 export type KycStatus = 'verified' | 'pending' | 'suspended';
 export type DisputeStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 
-export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1D';
+export type Timeframe = '1s' | '1m' | '5m' | '15m' | '1h' | '1D';
 
 export type NavPage =
   | 'dashboard'
@@ -286,6 +286,18 @@ export interface WalletTransfer {
   updatedAt: string;
 }
 
+export interface NewTradeEvent {
+  event: 'NEW_TRADE';
+  symbol: string;
+  price: number;
+  quantity: number;
+  side: 'BUY' | 'SELL';
+  timestamp: number;
+  source?: 'matching' | 'execution' | 'liquidity' | 'market_maker';
+  totalKsh?: number;
+  tradeId?: string;
+}
+
 export type TradingBusTopic =
   | 'trade.created'
   | 'trade.validated'
@@ -299,6 +311,18 @@ export type TradingBusTopic =
   | 'liquidity.updated'
   | 'price.updated'
   | 'trading.alert'
+  | 'NEW_TRADE'
+  | 'PRICE_UPDATE'
+  | 'ORDER_FILLED'
+  | 'LIMIT_ORDER_MATCHED'
+  | 'LIQUIDITY_ADDED'
+  | 'LIQUIDITY_REMOVED'
+  | 'VOLUME_SPIKE'
+  | 'MARKET_VOLATILITY_CHANGE'
+  | 'BID_INCREASE'
+  | 'ASK_INCREASE'
+  | 'LARGE_ORDER_FILLED'
+  | 'PRICE_IMPACT'
   | 'wallet.transfer.created'
   | 'wallet.sender.debited'
   | 'wallet.receiver.credited'

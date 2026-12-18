@@ -33,6 +33,7 @@ import {
   type LiquidityPool,
   type MarketStateStatus,
   type NavPage,
+  type NewTradeEvent,
   type OrderSide,
   type OrderType,
   type PlatformFeeConfig,
@@ -998,6 +999,20 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
     }
 
+    tradingEventBus.publish(
+      'LIQUIDITY_ADDED',
+      symbol,
+      `Added ${shareAmount.toLocaleString()} ${symbol} + KSH ${kshAmount.toLocaleString()} liquidity`,
+      { symbol, shareAmount, kshAmount, totalKsh: kshAmount * 2, spotPrice: nextPoolCalc.spotPrice },
+    );
+    tradingEventBus.publish(
+      'PRICE_UPDATE',
+      symbol,
+      `${symbol} pool price anchored at KSH ${nextPoolCalc.spotPrice.toFixed(2)}`,
+      { symbol, price: nextPoolCalc.spotPrice },
+    );
+    set({ tradingFeed: tradingEventBus.getRecentEvents() });
+
     pushToast({
       type: 'success',
       title: 'Liquidity Permanently Locked',
@@ -1116,6 +1131,58 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
     }
 
+    const filledQty = direction === 'ksh_to_shares' ? quote.outputAmount : amountIn;
+    const tradeSide: 'BUY' | 'SELL' = direction === 'ksh_to_shares' ? 'BUY' : 'SELL';
+    const newTradePayload: NewTradeEvent = {
+      event: 'NEW_TRADE',
+      symbol,
+      price: quote.spotPriceAfter,
+      quantity: filledQty,
+      side: tradeSide,
+      timestamp: Date.now(),
+      source: 'liquidity',
+      totalKsh: Number(tradeVolumeKsh.toFixed(2)),
+      tradeId,
+    };
+
+    tradingEventBus.publish(
+      'NEW_TRADE',
+      symbol,
+      `AMM ${tradeSide} ${filledQty.toFixed(2)} ${symbol} @ KSH ${quote.spotPriceAfter.toFixed(2)}`,
+      { ...newTradePayload, trade: newTradePayload },
+    );
+    tradingEventBus.publish(
+      'PRICE_UPDATE',
+      symbol,
+      `${symbol} price updated to KSH ${quote.spotPriceAfter.toFixed(2)}`,
+      { symbol, price: quote.spotPriceAfter, previousPrice: company.currentPrice },
+    );
+    tradingEventBus.publish(
+      direction === 'ksh_to_shares' ? 'LIQUIDITY_REMOVED' : 'LIQUIDITY_ADDED',
+      symbol,
+      `DEX pool reserves updated (${quote.newShareReserve.toFixed(2)} ${symbol})`,
+      {
+        symbol,
+        newShareReserve: quote.newShareReserve,
+        newKshReserve: quote.newKshReserve,
+        totalKsh: Number(tradeVolumeKsh.toFixed(2)),
+      },
+    );
+    if (tradeVolumeKsh >= 50_000) {
+      tradingEventBus.publish(
+        'LARGE_ORDER_FILLED',
+        symbol,
+        `Large AMM swap: KSH ${Number(tradeVolumeKsh.toFixed(0)).toLocaleString()} ${symbol}`,
+        { symbol, side: tradeSide, price: quote.spotPriceAfter, quantity: filledQty, totalKsh: tradeVolumeKsh },
+      );
+      tradingEventBus.publish(
+        'VOLUME_SPIKE',
+        symbol,
+        `Volume spike on ${symbol} AMM pool`,
+        { symbol, totalKsh: tradeVolumeKsh, quantity: filledQty },
+      );
+    }
+
     tradingEventBus.publish(
       'trade.executed',
       symbol,
@@ -1125,7 +1192,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         symbol,
         side: direction === 'ksh_to_shares' ? 'buy' : 'sell',
         orderType: 'market',
-        filledQty: direction === 'ksh_to_shares' ? quote.outputAmount : amountIn,
+        filledQty,
         totalKsh: Number(tradeVolumeKsh.toFixed(2)),
       },
     );
@@ -1531,8 +1598,67 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       actor.send({ type: 'COMPLETE' });
       syncLifecycle();
 
-      // Publish Kafka-style Event Bus & BroadcastChannel node sync events
+      // Publish real-time trade & candle events + BroadcastChannel node sync
       if (match.executedTrades.length > 0) {
+        const tradeSideUpper: 'BUY' | 'SELL' = side === 'buy' ? 'BUY' : 'SELL';
+        for (let i = 0; i < match.executedTrades.length; i++) {
+          const trd = match.executedTrades[i];
+          const source: NewTradeEvent['source'] =
+            trd.executionType === 'CLOB'
+              ? 'matching'
+              : match.poolMutation
+                ? 'liquidity'
+                : 'execution';
+          const newTradePayload: NewTradeEvent = {
+            event: 'NEW_TRADE',
+            symbol,
+            price: trd.price,
+            quantity: trd.quantity,
+            side: tradeSideUpper,
+            timestamp: Date.now() + i,
+            source,
+            totalKsh: trd.totalKsh,
+            tradeId: trd.id,
+          };
+
+          tradingEventBus.publish(
+            'NEW_TRADE',
+            symbol,
+            `${tradeSideUpper} ${trd.quantity.toLocaleString()} ${symbol} @ KSH ${trd.price.toFixed(2)}`,
+            { ...newTradePayload, trade: newTradePayload },
+          );
+
+          tradingEventBus.publish(
+            trd.executionType === 'CLOB' ? 'LIMIT_ORDER_MATCHED' : 'ORDER_FILLED',
+            symbol,
+            `${trd.executionType} ${tradeSideUpper} ${trd.quantity.toLocaleString()} ${symbol} @ KSH ${trd.price.toFixed(2)}`,
+            {
+              tradeId: trd.id,
+              symbol,
+              side: tradeSideUpper,
+              price: trd.price,
+              quantity: trd.quantity,
+              totalKsh: trd.totalKsh,
+            },
+          );
+
+          if (trd.totalKsh >= 50_000) {
+            tradingEventBus.publish(
+              'LARGE_ORDER_FILLED',
+              symbol,
+              `Institutional block: ${tradeSideUpper} ${trd.quantity.toLocaleString()} ${symbol} (KSH ${trd.totalKsh.toLocaleString()})`,
+              {
+                tradeId: trd.id,
+                symbol,
+                side: tradeSideUpper,
+                price: trd.price,
+                quantity: trd.quantity,
+                totalKsh: trd.totalKsh,
+              },
+            );
+          }
+        }
+
         tradingEventBus.publish(
           'trade.executed',
           symbol,
@@ -1549,6 +1675,25 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           },
         );
       }
+
+      if (
+        match.incomingOrder.status === 'Open' ||
+        match.incomingOrder.status === 'Partially Filled'
+      ) {
+        tradingEventBus.publish(
+          side === 'buy' ? 'BID_INCREASE' : 'ASK_INCREASE',
+          symbol,
+          `Resting ${side.toUpperCase()} limit added: ${(quantity - filledQty).toLocaleString()} ${symbol} @ KSH ${effectiveOrderPrice.toFixed(2)}`,
+          {
+            orderId: match.incomingOrder.id,
+            symbol,
+            side,
+            price: effectiveOrderPrice,
+            remainingQty: quantity - filledQty,
+          },
+        );
+      }
+
       if (match.incomingOrder.status === 'Partially Filled') {
         tradingEventBus.publish(
           'order.partial_fill',
@@ -1587,15 +1732,52 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       }
       if (filledQty > 0) {
         tradingEventBus.publish(
+          'PRICE_UPDATE',
+          symbol,
+          `${symbol} market price: KSH ${nextMarketPrice.toFixed(2)}`,
+          { symbol, price: nextMarketPrice, previousPrice: company.currentPrice },
+        );
+        tradingEventBus.publish(
           'price.updated',
           symbol,
           `${symbol} reference market price: KSH ${nextMarketPrice.toFixed(2)}`,
           { symbol, price: nextMarketPrice },
         );
+
+        const execImpactPct =
+          company.currentPrice > 0
+            ? Math.abs((nextMarketPrice - company.currentPrice) / company.currentPrice)
+            : 0;
+        if (execImpactPct >= 0.005) {
+          tradingEventBus.publish(
+            'PRICE_IMPACT',
+            symbol,
+            `${symbol} execution price impact ${(execImpactPct * 100).toFixed(2)}%`,
+            { symbol, price: nextMarketPrice, execImpactPct },
+          );
+        }
+
+        if (filledNotional >= 25_000) {
+          tradingEventBus.publish(
+            'VOLUME_SPIKE',
+            symbol,
+            `${symbol} volume surge: +KSH ${filledNotional.toLocaleString()}`,
+            { symbol, totalKsh: filledNotional, quantity: filledQty },
+          );
+        }
+
         const pctMove =
           company.prevPrice24h > 0
             ? Math.abs((nextMarketPrice - company.prevPrice24h) / company.prevPrice24h)
             : 0;
+        if (pctMove >= 0.015) {
+          tradingEventBus.publish(
+            'MARKET_VOLATILITY_CHANGE',
+            symbol,
+            `${symbol} volatility shift (${(pctMove * 100).toFixed(2)}% 24h range)`,
+            { symbol, price: nextMarketPrice, pctMove },
+          );
+        }
         if (pctMove >= 0.035 || filledNotional >= 50_000) {
           tradingEventBus.publish(
             'trading.alert',
