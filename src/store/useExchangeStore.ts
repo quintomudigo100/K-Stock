@@ -1,20 +1,29 @@
 import Decimal from 'decimal.js';
 import {
-  deleteDoc,
   doc,
+  getDoc,
+  increment,
+  runTransaction,
   serverTimestamp,
+  setDoc,
   Timestamp,
   updateDoc,
   writeBatch,
+  type WriteBatch,
 } from 'firebase/firestore';
 import { v4 as uuidv4 } from 'uuid';
 import { create } from 'zustand';
 import { INITIAL_FEE_CONFIG, INITIAL_TREASURY } from '../data/seedMarket';
 import { computeAddLiquidity, quoteAmmSwap } from '../engines/ammEngine';
-import { matchClobOrder } from '../engines/clobEngine';
+import { getSpotPricingFromDex, matchClobOrder } from '../engines/clobEngine';
+import { startTradeLifecycleActor } from '../engines/tradeLifecycleMachine';
+import { tradingEventBus } from '../engines/tradingEventBus';
+import { enqueueWalletTransferJob, startWalletTransferActor } from '../engines/walletTransferWorkflow';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   BLUEPRINT_CONSTRAINTS,
+  PRIMARY_ADMIN_EMAIL,
+  type AdminAuditLog,
   type ClobOrder,
   type CompanyStock,
   type DisputeStatus,
@@ -31,8 +40,12 @@ import {
   type ShareHolding,
   type Timeframe,
   type TradeExecution,
+  type TradeSettlementState,
+  type TradingBusEvent,
   type UserAccount,
   type UserNotification,
+  type WalletTransfer,
+  type WalletTransferStatus,
 } from '../types/exchange';
 
 export interface NotificationToast {
@@ -62,9 +75,29 @@ interface ExchangeState {
   escrowTransactions: EscrowTransaction[];
   disputes: DisputeTicket[];
   notifications: UserNotification[];
+  auditLogs: AdminAuditLog[];
+  walletTransfers: WalletTransfer[];
   treasury: PlatformTreasury;
   feeConfig: PlatformFeeConfig;
   toasts: NotificationToast[];
+  activeTradeLock: boolean;
+  pendingTransferCount: number;
+  lastTradeLifecycle: {
+    tradeId: string;
+    symbol: string;
+    state: TradeSettlementState;
+    history: TradeSettlementState[];
+    errorMessage: string | null;
+  } | null;
+  lastTransferLifecycle: {
+    transferId: string;
+    recipientEmail: string;
+    amountKsh: number;
+    state: WalletTransferStatus;
+    history: WalletTransferStatus[];
+    errorMessage: string | null;
+  } | null;
+  tradingFeed: TradingBusEvent[];
 
   // Setters
   setActivePage: (page: NavPage) => void;
@@ -82,13 +115,16 @@ interface ExchangeState {
   setEscrowTransactions: (txs: EscrowTransaction[]) => void;
   setDisputes: (disputes: DisputeTicket[]) => void;
   setNotifications: (notifications: UserNotification[]) => void;
+  setAuditLogs: (logs: AdminAuditLog[]) => void;
+  setWalletTransfers: (transfers: WalletTransfer[]) => void;
   setTreasury: (treasury: PlatformTreasury) => void;
   setFeeConfig: (feeConfig: PlatformFeeConfig) => void;
   pushToast: (toast: Omit<NotificationToast, 'id'>) => void;
   dismissToast: (id: string) => void;
 
   // User & Trading Actions
-  sendKshTransfer: (recipientEmail: string, amountKsh: number) => Promise<boolean>;
+  sendKshTransfer: (recipientEmail: string, amountKsh: number, idempotencyKey?: string) => Promise<boolean>;
+  reverseWalletTransfer: (transferId: string) => Promise<boolean>;
   createCompanyStock: (params: {
     name: string;
     registrationNumber: string;
@@ -172,7 +208,12 @@ interface ExchangeState {
   ) => Promise<boolean>;
   adminUpdateUser: (
     targetUid: string,
-    updates: Partial<Pick<UserAccount, 'kycStatus' | 'isFrozen' | 'role'>>,
+    updates: Partial<Pick<UserAccount, 'kycStatus' | 'isFrozen'>>,
+  ) => Promise<boolean>;
+  adminSetAdminPrivilege: (
+    targetUid: string,
+    targetEmail: string,
+    grant: boolean,
   ) => Promise<boolean>;
   adminResolveDispute: (
     disputeId: string,
@@ -218,9 +259,16 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   escrowTransactions: [],
   disputes: [],
   notifications: [],
+  auditLogs: [],
+  walletTransfers: [],
   treasury: INITIAL_TREASURY,
   feeConfig: INITIAL_FEE_CONFIG,
   toasts: [],
+  activeTradeLock: false,
+  pendingTransferCount: 0,
+  lastTradeLifecycle: null,
+  lastTransferLifecycle: null,
+  tradingFeed: tradingEventBus.getRecentEvents(),
 
   setActivePage: (activePage) => set({ activePage }),
   setSelectedSymbol: (selectedSymbol) => set({ selectedSymbol }),
@@ -243,7 +291,11 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             escrowTransactions: [],
             disputes: [],
             notifications: [],
+            auditLogs: [],
+            walletTransfers: [],
             allUsers: [],
+            lastTransferLifecycle: null,
+            pendingTransferCount: 0,
           }),
     })),
   setAllUsers: (allUsers) => set({ allUsers }),
@@ -264,6 +316,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   setEscrowTransactions: (escrowTransactions) => set({ escrowTransactions }),
   setDisputes: (disputes) => set({ disputes }),
   setNotifications: (notifications) => set({ notifications }),
+  setAuditLogs: (auditLogs) => set({ auditLogs }),
+  setWalletTransfers: (walletTransfers) => set({ walletTransfers }),
   setTreasury: (treasury) => set({ treasury }),
   setFeeConfig: (feeConfig) => set({ feeConfig }),
 
@@ -277,8 +331,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-  sendKshTransfer: async (recipientEmail, amountKsh) => {
-    const { account, isAuthenticated, pushToast } = get();
+  sendKshTransfer: async (recipientEmail, amountKsh, explicitIdempotencyKey) => {
+    const { account, allUsers, walletTransfers, isAuthenticated, pushToast } = get();
     if (!isAuthenticated || !auth.currentUser) {
       pushToast({ type: 'error', title: 'Sign In Required', message: 'Sign in with Google to transfer KSH.' });
       return false;
@@ -287,40 +341,431 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       pushToast({ type: 'error', title: 'Account Restricted', message: 'Your account is frozen pending admin review.' });
       return false;
     }
+
+    const targetEmail = recipientEmail.trim().toLowerCase();
+    const cleanAmount = Number(new Decimal(Number.isFinite(amountKsh) ? amountKsh : 0).toFixed(2));
+
+    if (!targetEmail.includes('@') || targetEmail.length < 3 || targetEmail.length > 160) {
+      pushToast({ type: 'error', title: 'Invalid Recipient', message: 'Enter a valid registered recipient email.' });
+      return false;
+    }
+    if (targetEmail === account.email.trim().toLowerCase()) {
+      pushToast({ type: 'error', title: 'Self-Transfer Blocked', message: 'Recipient email must belong to another K-STOCK user.' });
+      return false;
+    }
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      pushToast({ type: 'error', title: 'Invalid Transfer', message: 'Enter a positive KSH transfer amount.' });
+      return false;
+    }
     if (account.kshBalance <= 0) {
       pushToast({ type: 'error', title: 'Zero Balance Guard', message: 'Main KSH Wallet balance is zero.' });
       return false;
     }
-    if (!Number.isFinite(amountKsh) || amountKsh <= 0 || amountKsh > account.kshBalance) {
-      pushToast({ type: 'error', title: 'Invalid Transfer', message: 'Enter a valid KSH amount within your balance.' });
-      return false;
-    }
-    if (!recipientEmail.includes('@')) {
-      pushToast({ type: 'error', title: 'Invalid Recipient', message: 'Enter a valid recipient email.' });
+    if (cleanAmount > account.kshBalance) {
+      pushToast({
+        type: 'error',
+        title: 'Insufficient Balance',
+        message: `Transfer requires KSH ${cleanAmount.toLocaleString()} (Available: KSH ${account.kshBalance.toLocaleString()}).`,
+      });
       return false;
     }
 
     const uid = auth.currentUser.uid;
-    const nextBalance = Number(new Decimal(account.kshBalance).minus(amountKsh).toFixed(2));
-    try {
-      await updateDoc(doc(db, 'users', uid), {
-        kshBalance: nextBalance,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+    const idempotencyKey = (explicitIdempotencyKey || `wtx-${uuidv4().slice(0, 14)}`).slice(0, 128);
+    if (walletTransfers.some((t) => t.idempotencyKey === idempotencyKey && t.status !== 'Failed')) {
+      pushToast({ type: 'info', title: 'Duplicate Blocked', message: 'This transfer request was already submitted.' });
+      return false;
     }
 
-    pushToast({
-      type: 'success',
-      title: 'KSH Transfer Settled',
-      message: `Sent KSH ${amountKsh.toLocaleString()} to ${recipientEmail}.`,
+    // Lookup recipient UID in /userDirectory/{emailKey} (with Admin allUsers fallback)
+    let recipientUid = '';
+    try {
+      const dirSnap = await getDoc(doc(db, 'userDirectory', targetEmail));
+      if (dirSnap.exists()) {
+        recipientUid = String(dirSnap.data().uid ?? '');
+      } else if (hasAdminAuthority(account)) {
+        const matched = allUsers.find((u) => u.email.trim().toLowerCase() === targetEmail);
+        if (matched) {
+          recipientUid = matched.uid;
+          await setDoc(doc(db, 'userDirectory', targetEmail), {
+            uid: matched.uid,
+            email: targetEmail,
+            displayName: (matched.displayName || targetEmail.split('@')[0] || 'Trader').slice(0, 100),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('Recipient directory lookup notice:', err);
+    }
+
+    if (!recipientUid) {
+      pushToast({
+        type: 'error',
+        title: 'Recipient Not Found',
+        message: `No verified wallet found for ${targetEmail}. Ask the recipient to sign in once first.`,
+      });
+      return false;
+    }
+    if (recipientUid === uid) {
+      pushToast({ type: 'error', title: 'Self-Transfer Blocked', message: 'Cannot send KSH to your own wallet.' });
+      return false;
+    }
+
+    const transferId = `wtr-${uuidv4().slice(0, 12)}`;
+    const actor = startWalletTransferActor({
+      transferId,
+      senderUid: uid,
+      recipientEmail: targetEmail,
+      amountKsh: cleanAmount,
     });
-    return true;
+
+    const syncTransferLifecycle = () => {
+      const snap = actor.getSnapshot();
+      set({
+        lastTransferLifecycle: {
+          transferId,
+          recipientEmail: targetEmail,
+          amountKsh: cleanAmount,
+          state: snap.value as WalletTransferStatus,
+          history: snap.context.history,
+          errorMessage: snap.context.errorMessage,
+        },
+        tradingFeed: tradingEventBus.getRecentEvents(),
+      });
+    };
+
+    set((s) => ({ pendingTransferCount: s.pendingTransferCount + 1 }));
+    syncTransferLifecycle();
+
+    try {
+      return await enqueueWalletTransferJob(idempotencyKey, async () => {
+        const prevAccount = { ...get().account };
+        const prevTransfers = [...get().walletTransfers];
+        const isAdmin = hasAdminAuthority(prevAccount);
+
+        actor.send({ type: 'PROCESS' });
+        syncTransferLifecycle();
+
+        tradingEventBus.publish(
+          'wallet.transfer.created',
+          'KSH',
+          `Initiated KSH ${cleanAmount.toLocaleString()} transfer to ${targetEmail}`,
+          { transferId, senderUid: uid, recipientUid, amountKsh: cleanAmount },
+        );
+
+        const executeAtomicTransfer = async () => {
+          return runTransaction(db, async (tx) => {
+            const senderRef = doc(db, 'users', uid);
+            const senderSnap = await tx.get(senderRef);
+            if (!senderSnap.exists()) {
+              throw new Error('Sender wallet account could not be found.');
+            }
+            const sData = senderSnap.data();
+            if (sData.isFrozen === true) {
+              throw new Error('Sender account is frozen.');
+            }
+
+            const freshSenderBal = Number(sData.kshBalance ?? 0);
+            if (freshSenderBal <= 0 || cleanAmount > freshSenderBal) {
+              throw new Error(
+                `Insufficient KSH balance (Available: KSH ${freshSenderBal.toLocaleString()}).`,
+              );
+            }
+
+            const nextSenderBal = Number(new Decimal(freshSenderBal).minus(cleanAmount).toFixed(2));
+            const senderUpdates: Record<string, unknown> = {
+              kshBalance: nextSenderBal,
+              updatedAt: serverTimestamp(),
+            };
+            if (sData.kycStatus === undefined) senderUpdates.kycStatus = 'verified';
+            if (sData.isFrozen === undefined) senderUpdates.isFrozen = false;
+            if (sData.starterClaimed === undefined) senderUpdates.starterClaimed = true;
+
+            const transferRef = doc(db, 'walletTransfers', transferId);
+            const senderEmail = String(sData.email ?? prevAccount.email).slice(0, 160);
+
+            if (isAdmin) {
+              const recipientRef = doc(db, 'users', recipientUid);
+              const recipientSnap = await tx.get(recipientRef);
+              if (!recipientSnap.exists()) {
+                throw new Error(`Recipient wallet for ${targetEmail} does not exist.`);
+              }
+              const rData = recipientSnap.data();
+              const freshRecipientBal = Number(rData.kshBalance ?? 0);
+              const nextRecipientBal = Number(
+                new Decimal(freshRecipientBal).plus(cleanAmount).toFixed(2),
+              );
+              const recipientUpdates: Record<string, unknown> = {
+                kshBalance: nextRecipientBal,
+                updatedAt: serverTimestamp(),
+              };
+              if (rData.kycStatus === undefined) recipientUpdates.kycStatus = 'verified';
+              if (rData.isFrozen === undefined) recipientUpdates.isFrozen = false;
+              if (rData.starterClaimed === undefined) recipientUpdates.starterClaimed = true;
+
+              tx.update(senderRef, senderUpdates);
+              tx.update(recipientRef, recipientUpdates);
+              tx.set(transferRef, {
+                id: transferId,
+                senderUid: uid,
+                senderEmail,
+                recipientUid,
+                recipientEmail: targetEmail,
+                amountKsh: cleanAmount,
+                status: 'Completed',
+                idempotencyKey,
+                errorReason: '',
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+
+              const notifId = `ntf-${uuidv4().slice(0, 12)}`;
+              tx.set(doc(db, 'notifications', notifId), {
+                id: notifId,
+                userUid: recipientUid,
+                type: 'system',
+                title: `Received KSH ${cleanAmount.toLocaleString()}`,
+                message: `${senderEmail} transferred KSH ${cleanAmount.toLocaleString()} to your Main KSH Wallet.`,
+                read: false,
+                createdAt: serverTimestamp(),
+              });
+
+              return {
+                status: 'Completed' as WalletTransferStatus,
+                nextSenderBal,
+                nextRecipientBal,
+                senderEmail,
+              };
+            }
+
+            tx.update(senderRef, senderUpdates);
+            tx.set(transferRef, {
+              id: transferId,
+              senderUid: uid,
+              senderEmail,
+              recipientUid,
+              recipientEmail: targetEmail,
+              amountKsh: cleanAmount,
+              status: 'Processing',
+              idempotencyKey,
+              errorReason: '',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            return {
+              status: 'Processing' as WalletTransferStatus,
+              nextSenderBal,
+              nextRecipientBal: null,
+              senderEmail,
+            };
+          });
+        };
+
+        try {
+          let txRes: Awaited<ReturnType<typeof executeAtomicTransfer>>;
+          try {
+            txRes = await executeAtomicTransfer();
+          } catch (firstErr) {
+            const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+            const isBusinessError =
+              msg.includes('Insufficient') ||
+              msg.includes('frozen') ||
+              msg.includes('permission') ||
+              msg.includes('does not exist');
+            if (isBusinessError) throw firstErr;
+            // Automatic retry on transient Firestore transaction contention
+            actor.send({ type: 'FAIL', error: msg });
+            actor.send({ type: 'RETRY' });
+            syncTransferLifecycle();
+            txRes = await executeAtomicTransfer();
+          }
+
+          const nowIso = new Date().toISOString();
+          const newRecord: WalletTransfer = {
+            id: transferId,
+            senderUid: uid,
+            senderEmail: txRes.senderEmail,
+            recipientUid,
+            recipientEmail: targetEmail,
+            amountKsh: cleanAmount,
+            status: txRes.status,
+            idempotencyKey,
+            errorReason: '',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          const existingList = get().walletTransfers.filter((t) => t.id !== transferId);
+          set({
+            account: { ...get().account, kshBalance: txRes.nextSenderBal, updatedAt: nowIso },
+            walletTransfers: [newRecord, ...existingList],
+          });
+
+          tradingEventBus.publish(
+            'wallet.sender.debited',
+            'KSH',
+            `Debited KSH ${cleanAmount.toLocaleString()} from ${txRes.senderEmail} (New Bal: KSH ${txRes.nextSenderBal.toLocaleString()})`,
+            { transferId, uid, amountKsh: cleanAmount, kshBalance: txRes.nextSenderBal },
+          );
+          tradingEventBus.publish(
+            'balance.updated',
+            'KSH',
+            `Main KSH Wallet updated to KSH ${txRes.nextSenderBal.toLocaleString()}`,
+            { uid, kshBalance: txRes.nextSenderBal },
+          );
+          tradingEventBus.publish(
+            'wallet.updated',
+            'KSH',
+            `Wallet state synchronized`,
+            { uid, kshBalance: txRes.nextSenderBal },
+          );
+
+          if (txRes.status === 'Completed') {
+            actor.send({ type: 'COMPLETE' });
+            tradingEventBus.publish(
+              'wallet.receiver.credited',
+              'KSH',
+              `Credited +KSH ${cleanAmount.toLocaleString()} to ${targetEmail}`,
+              { transferId, recipientUid, amountKsh: cleanAmount, nextRecipientBal: txRes.nextRecipientBal },
+            );
+            tradingEventBus.publish(
+              'wallet.transfer.completed',
+              'KSH',
+              `Transfer ${transferId} completed atomically`,
+              { transferId, amountKsh: cleanAmount },
+            );
+          }
+
+          syncTransferLifecycle();
+          pushToast({
+            type: 'success',
+            title: txRes.status === 'Completed' ? 'KSH Transfer Completed' : 'KSH Transfer Dispatched',
+            message:
+              txRes.status === 'Completed'
+                ? `Sent KSH ${cleanAmount.toLocaleString()} to ${targetEmail}. Recipient balance credited immediately.`
+                : `Debited KSH ${cleanAmount.toLocaleString()} for ${targetEmail}. Recipient wallet will auto-credit on live sync.`,
+          });
+          return true;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          set({ account: prevAccount, walletTransfers: prevTransfers });
+          actor.send({ type: 'FAIL', error: errMsg });
+          actor.send({ type: 'REVERSE' });
+          tradingEventBus.publish(
+            'wallet.transfer.failed',
+            'KSH',
+            `Transfer ${transferId} failed: ${errMsg}`,
+            { transferId, error: errMsg },
+          );
+          tradingEventBus.publish(
+            'wallet.transfer.reversed',
+            'KSH',
+            `Rolled back debit for ${transferId}`,
+            { transferId },
+          );
+          syncTransferLifecycle();
+          pushToast({
+            type: 'error',
+            title: 'Transfer Failed & Rolled Back',
+            message: errMsg.includes('permission')
+              ? 'Firestore rejected the transfer permissions check. No funds were deducted.'
+              : errMsg,
+          });
+          return false;
+        }
+      });
+    } catch (queueErr) {
+      const msg = queueErr instanceof Error ? queueErr.message : String(queueErr);
+      pushToast({ type: 'info', title: 'Transfer Queue Notice', message: msg });
+      return false;
+    } finally {
+      set((s) => ({ pendingTransferCount: Math.max(0, s.pendingTransferCount - 1) }));
+      actor.stop();
+    }
+  },
+
+  reverseWalletTransfer: async (transferId) => {
+    const { account, walletTransfers, isAuthenticated, pushToast } = get();
+    if (!isAuthenticated || !auth.currentUser) return false;
+    const uid = auth.currentUser.uid;
+    const target = walletTransfers.find((t) => t.id === transferId);
+    if (!target || target.senderUid !== uid || target.status !== 'Processing') {
+      pushToast({ type: 'error', title: 'Cannot Reverse', message: 'Only unclaimed outgoing transfers can be reversed.' });
+      return false;
+    }
+
+    try {
+      return await enqueueWalletTransferJob(`reverse-${transferId}`, async () => {
+        const result = await runTransaction(db, async (tx) => {
+          const transferRef = doc(db, 'walletTransfers', transferId);
+          const tSnap = await tx.get(transferRef);
+          if (!tSnap.exists()) throw new Error('Transfer record not found.');
+          const tData = tSnap.data();
+          if (tData.senderUid !== uid || tData.status !== 'Processing') {
+            throw new Error('Transfer was already claimed or closed.');
+          }
+
+          const senderRef = doc(db, 'users', uid);
+          const sSnap = await tx.get(senderRef);
+          if (!sSnap.exists()) throw new Error('Sender wallet missing.');
+          const sData = sSnap.data();
+          const amt = Number(tData.amountKsh ?? 0);
+          const nextBal = Number(new Decimal(Number(sData.kshBalance ?? 0)).plus(amt).toFixed(2));
+
+          tx.update(senderRef, { kshBalance: nextBal, updatedAt: serverTimestamp() });
+          tx.update(transferRef, {
+            status: 'Reversed',
+            errorReason: 'Reversed by sender prior to recipient claim',
+            updatedAt: serverTimestamp(),
+          });
+          return { amt, nextBal };
+        });
+
+        const nowIso = new Date().toISOString();
+        set({
+          account: { ...account, kshBalance: result.nextBal, updatedAt: nowIso },
+          walletTransfers: walletTransfers.map((t) =>
+            t.id === transferId
+              ? { ...t, status: 'Reversed', errorReason: 'Reversed by sender prior to recipient claim', updatedAt: nowIso }
+              : t,
+          ),
+        });
+
+        tradingEventBus.publish(
+          'wallet.transfer.reversed',
+          'KSH',
+          `Reversed KSH ${result.amt.toLocaleString()} transfer ${transferId} back to sender`,
+          { transferId, nextBal: result.nextBal },
+        );
+        tradingEventBus.publish(
+          'balance.updated',
+          'KSH',
+          `Refunded KSH ${result.amt.toLocaleString()} to Main Wallet`,
+          { uid, kshBalance: result.nextBal },
+        );
+        set({ tradingFeed: tradingEventBus.getRecentEvents() });
+
+        pushToast({
+          type: 'info',
+          title: 'Transfer Reversed',
+          message: `Refunded KSH ${result.amt.toLocaleString()} to your Main KSH Wallet.`,
+        });
+        return true;
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Reversal Failed',
+        message: err instanceof Error ? err.message : 'Unable to reverse transfer.',
+      });
+      return false;
+    }
   },
 
   createCompanyStock: async (params) => {
-    const { account, companies, treasury, feeConfig, isAuthenticated, pushToast } = get();
+    const { account, companies, holdings, feeConfig, isAuthenticated, pushToast } = get();
     if (!isAuthenticated || !auth.currentUser) {
       pushToast({ type: 'error', title: 'Sign In Required', message: 'Sign in with Google to submit a company share for approval.' });
       return false;
@@ -358,6 +803,21 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       return false;
     }
 
+    // Check Firestore directly in case another user has already submitted this ticker in Pending/Declined state
+    try {
+      const existingCompanySnap = await getDoc(doc(db, 'companies', symbol));
+      if (existingCompanySnap.exists()) {
+        pushToast({
+          type: 'error',
+          title: 'Ticker Already Registered',
+          message: `The symbol ${symbol} is already taken or pending verification. Choose a unique ticker.`,
+        });
+        return false;
+      }
+    } catch (err) {
+      console.warn('Ticker availability lookup notice:', err);
+    }
+
     const uid = auth.currentUser.uid;
     const now = new Date().toISOString();
     const newBalance = Number(new Decimal(account.kshBalance).minus(fee).toFixed(2));
@@ -383,6 +843,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       updatedAt: now,
     };
 
+    const existingHolding = holdings.find((h) => h.symbol === symbol);
+
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'users', uid), {
@@ -394,18 +856,26 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      batch.set(doc(db, 'users', uid, 'holdings', symbol), {
-        symbol,
-        ownerUid: uid,
-        quantity: params.initialSupply,
-        avgCostKsh: params.initialPrice,
-        unclaimedDividendsKsh: 0,
-        lastDividendClaimAt: Timestamp.now(),
-        updatedAt: serverTimestamp(),
-      });
+      if (existingHolding) {
+        batch.update(doc(db, 'users', uid, 'holdings', symbol), {
+          quantity: existingHolding.quantity + params.initialSupply,
+          avgCostKsh: params.initialPrice,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, 'users', uid, 'holdings', symbol), {
+          symbol,
+          ownerUid: uid,
+          quantity: params.initialSupply,
+          avgCostKsh: params.initialPrice,
+          unclaimedDividendsKsh: 0,
+          lastDividendClaimAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       batch.update(doc(db, 'platform', 'treasury'), {
-        treasuryBalanceKsh: treasury.treasuryBalanceKsh + fee,
-        creationFeesKsh: treasury.creationFeesKsh + fee,
+        treasuryBalanceKsh: increment(fee),
+        creationFeesKsh: increment(fee),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -586,8 +1056,6 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     const tradeVolumeKsh = direction === 'ksh_to_shares' ? amountIn : quote.outputAmount;
     const tradeId = `trd-${uuidv4().slice(0, 12)}`;
     const nextDividendShare = quote.shareholderFeeKsh;
-    const nextTreasuryBalance = Number(new Decimal(treasury.treasuryBalanceKsh).plus(quote.treasuryFeeKsh).toFixed(4));
-    const nextSwapFees = Number(new Decimal(treasury.swapFeesKsh).plus(quote.treasuryFeeKsh).toFixed(4));
 
     try {
       const batch = writeBatch(db);
@@ -639,14 +1107,30 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         createdAt: serverTimestamp(),
       });
       batch.update(doc(db, 'platform', 'treasury'), {
-        treasuryBalanceKsh: nextTreasuryBalance,
-        swapFeesKsh: nextSwapFees,
+        treasuryBalanceKsh: increment(quote.treasuryFeeKsh),
+        swapFeesKsh: increment(quote.treasuryFeeKsh),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
     }
+
+    tradingEventBus.publish('liquidity.updated', symbol, `DEX pool swapped (${direction})`, {
+      symbol,
+      newShareReserve: quote.newShareReserve,
+      newKshReserve: quote.newKshReserve,
+    });
+    tradingEventBus.publish('price.updated', symbol, `${symbol} DEX price updated to KSH ${quote.spotPriceAfter.toFixed(2)}`, {
+      symbol,
+      price: quote.spotPriceAfter,
+    });
+    tradingEventBus.publish('balance.updated', symbol, `AMM swap balances settled`, {
+      symbol,
+      nextKshBal,
+      nextShareQty,
+    });
+    set({ tradingFeed: tradingEventBus.getRecentEvents() });
 
     pushToast({
       type: 'success',
@@ -660,7 +1144,13 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   },
 
   placeClobOrder: async ({ symbol, side, orderType, price, quantity }) => {
-    const { account, holdings, orders, companies, treasury, feeConfig, isAuthenticated, pushToast } = get();
+    const state = get();
+    const { account, holdings, orders, companies, pools, isAuthenticated, activeTradeLock, pushToast } = state;
+
+    if (activeTradeLock) {
+      pushToast({ type: 'info', title: 'Settlement In Progress', message: 'Wait for the current order settlement to complete.' });
+      return false;
+    }
     if (!isAuthenticated || !auth.currentUser) {
       pushToast({ type: 'error', title: 'Sign In Required', message: 'Sign in with Google to place orders.' });
       return false;
@@ -675,69 +1165,206 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       pushToast({ type: 'error', title: 'Not Approved', message: 'Only admin-approved shares can be traded.' });
       return false;
     }
-
-    const effectiveOrderPrice = orderType === 'market' ? company.currentPrice : price;
-    const notionalEst = new Decimal(effectiveOrderPrice).mul(quantity);
-    const holding = holdings.find((h) => h.symbol === symbol);
-
-    if (side === 'buy') {
-      if (account.kshBalance <= 0 || notionalEst.gt(account.kshBalance)) {
-        pushToast({ type: 'error', title: 'Insufficient KSH Balance', message: `Order requires KSH ${notionalEst.toFixed(2)}.` });
-        return false;
-      }
-    } else if (!holding || holding.quantity < quantity) {
-      pushToast({ type: 'error', title: 'Insufficient Shares', message: `You hold ${holding?.quantity ?? 0} ${symbol} shares.` });
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      pushToast({ type: 'error', title: 'Invalid Quantity', message: 'Order quantity must be greater than zero.' });
       return false;
     }
 
-    const uid = auth.currentUser.uid;
-    const match = matchClobOrder({
+    const workflowId = `wf-${uuidv4().slice(0, 10)}`;
+    const actor = startTradeLifecycleActor({
+      tradeId: workflowId,
       symbol,
-      userUid: uid,
       side,
       orderType,
-      price: effectiveOrderPrice,
       quantity,
-      restingOrders: orders,
-      spreadFeeRate: feeConfig.clobSpreadRate,
     });
+    const syncLifecycle = () => {
+      const snap = actor.getSnapshot();
+      set({
+        lastTradeLifecycle: {
+          tradeId: workflowId,
+          symbol,
+          state: snap.value as TradeSettlementState,
+          history: snap.context.history,
+          errorMessage: snap.context.errorMessage,
+        },
+        tradingFeed: tradingEventBus.getRecentEvents(),
+      });
+    };
 
-    if (orderType === 'market' && match.executedTrades.length === 0) {
-      pushToast({ type: 'error', title: 'No Counterparty Liquidity', message: 'No resting limit orders available to fill a market order.' });
-      return false;
-    }
+    set({ activeTradeLock: true, marketStatus: 'Processing' });
+    syncLifecycle();
 
-    const filledQty = match.incomingOrder.filledQuantity;
-    const filledNotional = match.totalVolumeKsh;
-    const spreadFee = match.totalSpreadFeeKsh;
-
-    const kshDelta =
-      side === 'buy'
-        ? -Number(new Decimal(orderType === 'limit' ? effectiveOrderPrice * quantity : filledNotional).plus(spreadFee).toFixed(2))
-        : Number(new Decimal(filledNotional).minus(spreadFee).toFixed(2));
-    const nextKshBal = Math.max(0, Number(new Decimal(account.kshBalance).plus(kshDelta).toFixed(2)));
-
-    const prevShares = holding?.quantity ?? 0;
-    const shareDelta = side === 'buy' ? filledQty : -quantity;
-    const nextShares = Math.max(0, Number(new Decimal(prevShares).plus(shareDelta).toFixed(6)));
-    const nextPrice = match.lastTradePrice ?? company.currentPrice;
+    // Save state snapshot for FailedTradeRecoveryWorkflow rollback
+    const prevAccount = { ...account };
+    const prevHoldings = [...holdings];
+    const prevCompanies = [...companies];
+    const prevPools = [...pools];
+    const prevOrders = [...orders];
+    const prevTrades = [...state.trades];
 
     try {
+      // 1. VALIDATING (XState VALIDATING)
+      actor.send({ type: 'VALIDATE' });
+      syncLifecycle();
+
+      const pool = pools.find((p) => p.symbol === symbol);
+      const spreadRate = BLUEPRINT_CONSTRAINTS.CLOB_SPREAD_FEE_RATE; // fixed 0.1% spread
+      const spot = getSpotPricingFromDex(company.currentPrice, pool, spreadRate);
+      const effectiveOrderPrice =
+        orderType === 'market' ? (side === 'buy' ? spot.buyPrice : spot.sellPrice) : price;
+
+      if (!Number.isFinite(effectiveOrderPrice) || effectiveOrderPrice <= 0) {
+        actor.send({ type: 'FAIL', error: 'Order price must be greater than zero.' });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({ type: 'error', title: 'Invalid Price', message: 'Enter a valid order price above zero.' });
+        return false;
+      }
+
+      const requiredKsh = new Decimal(effectiveOrderPrice).mul(quantity);
+      const holding = holdings.find((h) => h.symbol === symbol);
+
+      if (side === 'buy') {
+        if (account.kshBalance <= 0 || requiredKsh.gt(account.kshBalance)) {
+          actor.send({ type: 'FAIL', error: `Insufficient KSH. Required: KSH ${requiredKsh.toFixed(2)}` });
+          actor.send({ type: 'DO_ROLLBACK' });
+          syncLifecycle();
+          pushToast({
+            type: 'error',
+            title: 'Insufficient KSH Balance',
+            message: `Order requires KSH ${requiredKsh.toFixed(2)} (Balance: KSH ${account.kshBalance.toFixed(2)}).`,
+          });
+          return false;
+        }
+      } else if (!holding || holding.quantity <= 0 || holding.quantity < quantity) {
+        actor.send({ type: 'FAIL', error: `Insufficient ${symbol} shares.` });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({
+          type: 'error',
+          title: 'Insufficient Shares',
+          message: `You hold ${holding?.quantity ?? 0} ${symbol} shares.`,
+        });
+        return false;
+      }
+
+      tradingEventBus.publish('trade.created', symbol, `${orderType.toUpperCase()} ${side.toUpperCase()} ${quantity} ${symbol}`, {
+        workflowId,
+        symbol,
+        side,
+        orderType,
+        quantity,
+        price: effectiveOrderPrice,
+      });
+      tradingEventBus.publish('trade.validated', symbol, `Validated ${symbol} order & DEX reference KSH ${spot.dexReferencePrice.toFixed(2)}`, {
+        workflowId,
+        dexReferencePrice: spot.dexReferencePrice,
+      });
+
+      // 2. ASSET_LOCKED -> MATCHING -> EXECUTING
+      actor.send({ type: 'LOCK_ASSETS' });
+      syncLifecycle();
+
+      actor.send({ type: 'MATCH' });
+      syncLifecycle();
+
+      const uid = auth.currentUser.uid;
+      const match = matchClobOrder({
+        symbol,
+        userUid: uid,
+        side,
+        orderType,
+        price: effectiveOrderPrice,
+        quantity,
+        restingOrders: orders,
+        companyPrice: company.currentPrice,
+        pool,
+        spreadFeeRate: spreadRate,
+      });
+
+      if (orderType === 'market' && match.executedTrades.length === 0) {
+        actor.send({ type: 'FAIL', error: 'No liquidity available for market execution.' });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({
+          type: 'error',
+          title: 'Execution Unavailable',
+          message: 'Unable to execute market order due to zero liquidity.',
+        });
+        return false;
+      }
+
+      actor.send({ type: 'EXECUTE' });
+      syncLifecycle();
+
+      const filledQty = match.incomingOrder.filledQuantity;
+      const filledNotional = match.totalVolumeKsh;
+      const spreadFee = match.totalSpreadFeeKsh;
+
+      const nextKshBal = Number(new Decimal(account.kshBalance).plus(match.takerKshDelta).toFixed(2));
+      if (nextKshBal < -0.01) {
+        actor.send({ type: 'FAIL', error: 'Settlement would cause negative KSH balance.' });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({ type: 'error', title: 'Insufficient KSH', message: 'Balance check failed during settlement.' });
+        return false;
+      }
+      const safeKshBal = Math.max(0, nextKshBal);
+
+      const prevShares = holding?.quantity ?? 0;
+      const nextShares = Number(new Decimal(prevShares).plus(match.takerShareDelta).toFixed(6));
+      if (nextShares < -0.000001) {
+        actor.send({ type: 'FAIL', error: 'Settlement would cause negative share balance.' });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({ type: 'error', title: 'Insufficient Shares', message: 'Share balance check failed during settlement.' });
+        return false;
+      }
+      const safeNextShares = Math.max(0, nextShares);
+
+      const avgExecPrice =
+        filledQty > 0 ? Number(new Decimal(filledNotional).div(filledQty).toFixed(4)) : effectiveOrderPrice;
+      const prevAvgCost = holding?.avgCostKsh ?? avgExecPrice;
+      const nextAvgCost =
+        side === 'buy' && filledQty > 0 && safeNextShares > 0
+          ? Number(
+              new Decimal(prevShares)
+                .mul(prevAvgCost)
+                .plus(new Decimal(filledQty).mul(avgExecPrice))
+                .div(safeNextShares)
+                .toFixed(4),
+            )
+          : prevAvgCost;
+
+      const nextMarketPrice = match.poolMutation
+        ? match.poolMutation.spotPriceAfter
+        : match.lastTradePrice ?? company.currentPrice;
+
+      // 3. SETTLING (BalanceSettlementWorkflow -> atomic Firestore writeBatch)
+      actor.send({ type: 'SETTLE' });
+      syncLifecycle();
+
       const batch = writeBatch(db);
-      batch.update(doc(db, 'users', uid), { kshBalance: nextKshBal, updatedAt: serverTimestamp() });
+      batch.update(doc(db, 'users', uid), {
+        kshBalance: safeKshBal,
+        updatedAt: serverTimestamp(),
+      });
+
       const holdRef = doc(db, 'users', uid, 'holdings', symbol);
-      if (holding) {
+      const existingHoldingSnap = await getDoc(holdRef);
+      if (existingHoldingSnap.exists()) {
         batch.update(holdRef, {
-          quantity: nextShares,
-          avgCostKsh: side === 'buy' && filledQty > 0 ? nextPrice : holding.avgCostKsh,
+          quantity: safeNextShares,
+          avgCostKsh: nextAvgCost,
           updatedAt: serverTimestamp(),
         });
-      } else if (nextShares > 0) {
+      } else if (safeNextShares > 0 || side === 'buy') {
         batch.set(holdRef, {
           symbol,
           ownerUid: uid,
-          quantity: nextShares,
-          avgCostKsh: nextPrice,
+          quantity: safeNextShares,
+          avgCostKsh: nextAvgCost,
           unclaimedDividendsKsh: 0,
           lastDividendClaimAt: Timestamp.fromMillis(Date.now() - BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS),
           updatedAt: serverTimestamp(),
@@ -768,33 +1395,199 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         });
       }
 
+      for (const cs of match.counterpartySettlements) {
+        const settleId = `stl-${uuidv4().slice(0, 12)}`;
+        batch.set(doc(db, 'pendingSettlements', settleId), {
+          id: settleId,
+          tradeId: cs.tradeId,
+          orderId: cs.orderId,
+          senderUid: uid,
+          recipientUid: cs.recipientUid,
+          symbol: cs.symbol,
+          creditKsh: cs.creditKsh,
+          creditShares: cs.creditShares,
+          execPrice: cs.execPrice,
+          claimed: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (match.poolMutation && pool) {
+        batch.update(doc(db, 'pools', symbol), {
+          shareReserve: match.poolMutation.shareReserve,
+          kshReserve: match.poolMutation.kshReserve,
+          kInvariant: match.poolMutation.kInvariant,
+          feesEarnedTreasuryKsh: match.poolMutation.feesEarnedTreasuryKsh,
+          swapCount: match.poolMutation.swapCount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       batch.update(doc(db, 'companies', symbol), {
-        currentPrice: nextPrice,
+        currentPrice: nextMarketPrice,
         volume24h: Number((company.volume24h + filledNotional).toFixed(2)),
         updatedAt: serverTimestamp(),
       });
 
       if (spreadFee > 0) {
         batch.update(doc(db, 'platform', 'treasury'), {
-          treasuryBalanceKsh: Number((treasury.treasuryBalanceKsh + spreadFee).toFixed(4)),
-          tradingSpreadsKsh: Number((treasury.tradingSpreadsKsh + spreadFee).toFixed(4)),
+          treasuryBalanceKsh: increment(spreadFee),
+          tradingSpreadsKsh: increment(spreadFee),
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `orders/${match.incomingOrder.id}`);
-    }
 
-    pushToast({
-      type: 'success',
-      title: `CLOB ${side.toUpperCase()} ${match.incomingOrder.status}`,
-      message:
-        filledQty > 0
-          ? `Matched ${filledQty.toFixed(2)} ${symbol} at KSH ${nextPrice.toFixed(2)}.`
-          : `Placed resting ${side} limit order for ${quantity} ${symbol} at KSH ${effectiveOrderPrice.toFixed(2)}.`,
-    });
-    return true;
+      await batch.commit();
+
+      // 4. BALANCE_UPDATED -> COMPLETED (Instant Zustand + Cross-Node Event Broadcast)
+      const nowIso = new Date().toISOString();
+      const updatedAccount: UserAccount = { ...account, kshBalance: safeKshBal, updatedAt: nowIso };
+      const updatedHoldings: ShareHolding[] = holding
+        ? holdings.map((h) =>
+            h.symbol === symbol
+              ? { ...h, quantity: safeNextShares, avgCostKsh: nextAvgCost, updatedAt: nowIso }
+              : h,
+          )
+        : [
+            ...holdings,
+            {
+              symbol,
+              ownerUid: uid,
+              quantity: safeNextShares,
+              avgCostKsh: nextAvgCost,
+              unclaimedDividendsKsh: 0,
+              lastDividendClaimAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ];
+
+      const updatedCompanies = companies.map((c) =>
+        c.symbol === symbol
+          ? {
+              ...c,
+              currentPrice: nextMarketPrice,
+              volume24h: Number((c.volume24h + filledNotional).toFixed(2)),
+              updatedAt: nowIso,
+            }
+          : c,
+      );
+
+      const updatedPools =
+        match.poolMutation && pool
+          ? pools.map((p) =>
+              p.symbol === symbol
+                ? {
+                    ...p,
+                    shareReserve: match.poolMutation!.shareReserve,
+                    kshReserve: match.poolMutation!.kshReserve,
+                    kInvariant: match.poolMutation!.kInvariant,
+                    feesEarnedTreasuryKsh: match.poolMutation!.feesEarnedTreasuryKsh,
+                    swapCount: match.poolMutation!.swapCount,
+                    updatedAt: nowIso,
+                  }
+                : p,
+            )
+          : pools;
+
+      const makerMap = new Map(match.updatedCounterOrders.map((m) => [m.id, m]));
+      const updatedOrders = [
+        match.incomingOrder,
+        ...orders.map((o) => makerMap.get(o.id) ?? o),
+      ];
+      const updatedTrades = [...match.executedTrades, ...state.trades].slice(0, 100);
+
+      set({
+        account: updatedAccount,
+        holdings: updatedHoldings,
+        companies: updatedCompanies,
+        pools: updatedPools,
+        orders: updatedOrders,
+        trades: updatedTrades,
+        marketStatus: 'Live',
+      });
+
+      actor.send({ type: 'MARK_BALANCE_UPDATED' });
+      syncLifecycle();
+
+      actor.send({ type: 'COMPLETE' });
+      syncLifecycle();
+
+      // Publish Kafka-style Event Bus & BroadcastChannel node sync events
+      if (match.executedTrades.length > 0) {
+        tradingEventBus.publish(
+          'trade.executed',
+          symbol,
+          `Executed ${side.toUpperCase()} ${filledQty} ${symbol} @ KSH ${avgExecPrice.toFixed(2)}`,
+          { tradeId: match.executedTrades[0].id, symbol, side, filledQty, avgExecPrice, spreadFee },
+        );
+      }
+      tradingEventBus.publish(
+        'balance.updated',
+        symbol,
+        `KSH: ${safeKshBal.toLocaleString()} · ${symbol}: ${safeNextShares.toLocaleString()}`,
+        { kshBalance: safeKshBal, shareBalance: safeNextShares, symbol },
+      );
+      tradingEventBus.publish(
+        'wallet.updated',
+        symbol,
+        `Spot & Portfolio wallets updated immediately`,
+        { uid, kshBalance: safeKshBal, symbol, shareBalance: safeNextShares },
+      );
+      if (match.poolMutation) {
+        tradingEventBus.publish(
+          'liquidity.updated',
+          symbol,
+          `Pool reserves: ${match.poolMutation.shareReserve.toLocaleString()} ${symbol} / KSH ${match.poolMutation.kshReserve.toLocaleString()}`,
+          { symbol, ...match.poolMutation },
+        );
+      }
+      if (filledQty > 0) {
+        tradingEventBus.publish(
+          'price.updated',
+          symbol,
+          `${symbol} reference market price: KSH ${nextMarketPrice.toFixed(2)}`,
+          { symbol, price: nextMarketPrice },
+        );
+      }
+      tradingEventBus.publish(
+        'trade.completed',
+        symbol,
+        `Order ${match.incomingOrder.id} ${match.incomingOrder.status} (${actor.getSnapshot().value})`,
+        { orderId: match.incomingOrder.id, status: match.incomingOrder.status },
+      );
+      set({ tradingFeed: tradingEventBus.getRecentEvents() });
+
+      pushToast({
+        type: 'success',
+        title: `Spot ${side.toUpperCase()} ${match.incomingOrder.status}`,
+        message:
+          filledQty > 0
+            ? `Settled ${filledQty.toLocaleString()} ${symbol} @ KSH ${avgExecPrice.toFixed(2)} · KSH Bal: KSH ${safeKshBal.toLocaleString()}`
+            : `Locked assets for resting ${side} limit order (${quantity} ${symbol} @ KSH ${effectiveOrderPrice.toFixed(2)}).`,
+      });
+      return true;
+    } catch (err) {
+      // FailedTradeRecoveryWorkflow: restore previous state & transition XState FAILED -> ROLLBACK -> RETRY
+      set({
+        account: prevAccount,
+        holdings: prevHoldings,
+        companies: prevCompanies,
+        pools: prevPools,
+        orders: prevOrders,
+        trades: prevTrades,
+        marketStatus: 'Error Recovery',
+      });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      actor.send({ type: 'FAIL', error: errMsg });
+      actor.send({ type: 'DO_ROLLBACK' });
+      actor.send({ type: 'DO_RETRY' });
+      syncLifecycle();
+      handleFirestoreError(err, OperationType.WRITE, `orders/${symbol}`);
+    } finally {
+      set({ activeTradeLock: false, marketStatus: 'Live' });
+      actor.stop();
+    }
+    return false;
   },
 
   cancelClobOrder: async (orderId) => {
@@ -807,31 +1600,76 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     const remainingQty = Math.max(0, order.quantity - order.filledQuantity);
     const refundKsh = order.side === 'buy' ? Number((remainingQty * order.price).toFixed(2)) : 0;
     const refundShares = order.side === 'sell' ? remainingQty : 0;
+    const nextKsh = Number((account.kshBalance + refundKsh).toFixed(2));
+    const holding = holdings.find((h) => h.symbol === order.symbol);
+    const nextShares = Number(((holding?.quantity ?? 0) + refundShares).toFixed(6));
 
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'orders', orderId), { status: 'Cancelled', updatedAt: serverTimestamp() });
       if (refundKsh > 0) {
         batch.update(doc(db, 'users', uid), {
-          kshBalance: Number((account.kshBalance + refundKsh).toFixed(2)),
+          kshBalance: nextKsh,
           updatedAt: serverTimestamp(),
         });
       }
       if (refundShares > 0) {
-        const holding = holdings.find((h) => h.symbol === order.symbol);
-        if (holding) {
-          batch.update(doc(db, 'users', uid, 'holdings', order.symbol), {
-            quantity: Number((holding.quantity + refundShares).toFixed(6)),
+        const holdRef = doc(db, 'users', uid, 'holdings', order.symbol);
+        const holdSnap = await getDoc(holdRef);
+        if (holdSnap.exists()) {
+          batch.update(holdRef, {
+            quantity: nextShares,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(holdRef, {
+            symbol: order.symbol,
+            ownerUid: uid,
+            quantity: nextShares,
+            avgCostKsh: order.price,
+            unclaimedDividendsKsh: 0,
+            lastDividendClaimAt: Timestamp.now(),
             updatedAt: serverTimestamp(),
           });
         }
       }
       await batch.commit();
+
+      const nowIso = new Date().toISOString();
+      set({
+        account: refundKsh > 0 ? { ...account, kshBalance: nextKsh, updatedAt: nowIso } : account,
+        holdings:
+          refundShares > 0
+            ? holding
+              ? holdings.map((h) => (h.symbol === order.symbol ? { ...h, quantity: nextShares, updatedAt: nowIso } : h))
+              : [
+                  ...holdings,
+                  {
+                    symbol: order.symbol,
+                    ownerUid: uid,
+                    quantity: nextShares,
+                    avgCostKsh: order.price,
+                    unclaimedDividendsKsh: 0,
+                    lastDividendClaimAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                ]
+            : holdings,
+        orders: orders.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled', updatedAt: nowIso } : o)),
+      });
+
+      tradingEventBus.publish(
+        'wallet.updated',
+        order.symbol,
+        `Cancelled ${orderId}; released ${refundKsh > 0 ? `KSH ${refundKsh.toFixed(2)}` : `${refundShares} ${order.symbol}`}`,
+        { orderId, refundKsh, refundShares },
+      );
+      set({ tradingFeed: tradingEventBus.getRecentEvents() });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `orders/${orderId}`);
     }
 
-    pushToast({ type: 'info', title: 'Order Cancelled', message: `Order ${orderId} cancelled.` });
+    pushToast({ type: 'info', title: 'Order Cancelled & Unlocked', message: `Order ${orderId} cancelled and locked funds released.` });
     return true;
   },
 
@@ -883,7 +1721,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         updatedAt: serverTimestamp(),
       });
       batch.update(doc(db, 'platform', 'treasury'), {
-        treasuryBalanceKsh: treasury.treasuryBalanceKsh + appFee,
+        treasuryBalanceKsh: increment(appFee),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -1009,7 +1847,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         updatedAt: serverTimestamp(),
       });
       batch.update(doc(db, 'escrowProviders', providerUid), {
-        totalSettledKsh: provider.totalSettledKsh + kshAmount,
+        totalSettledKsh: increment(kshAmount),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -1112,10 +1950,10 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     }
   },
 
-  // Admin Governance Actions
+  // Admin Governance Actions (with immutable audit logging)
   adminReviewShare: async (symbol, decision, reason) => {
     const { account, companies, pushToast } = get();
-    if (!auth.currentUser || account.role !== 'admin') return false;
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     const comp = companies.find((c) => c.symbol === symbol);
     if (!comp) return false;
 
@@ -1124,36 +1962,107 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       return false;
     }
 
+    const companyRef = doc(db, 'companies', symbol);
+    let existingData: Record<string, unknown> = {};
+    try {
+      const snap = await getDoc(companyRef);
+      if (!snap.exists()) {
+        pushToast({ type: 'error', title: 'Listing Not Found', message: `${symbol} no longer exists.` });
+        return false;
+      }
+      existingData = snap.data();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `companies/${symbol}`);
+      return false;
+    }
+
+    const rawName = String(existingData.name ?? comp.name ?? symbol).trim();
+    const safeName = (rawName.length >= 2 ? rawName : `${symbol} Holdings`).slice(0, BLUEPRINT_CONSTRAINTS.COMPANY_NAME_MAX);
+
+    const rawReg = String(existingData.registrationNumber ?? comp.registrationNumber ?? '').trim();
+    const safeReg = (rawReg.length >= 4 ? rawReg : `PVT-${symbol}-REG`).slice(0, BLUEPRINT_CONSTRAINTS.REG_NUMBER_MAX);
+
+    const rawSector = String(existingData.sector ?? comp.sector ?? 'General').trim();
+    const safeSector = (rawSector.length >= 2 ? rawSector : 'General').slice(0, BLUEPRINT_CONSTRAINTS.SECTOR_MAX);
+
+    const rawDesc = String(existingData.description ?? comp.description ?? '').trim();
+    const safeDesc = (rawDesc.length >= 1 ? rawDesc : `${safeName} corporate equity listed on K-STOCK.`).slice(0, BLUEPRINT_CONSTRAINTS.DESCRIPTION_MAX);
+
+    const rawLogo = String(existingData.logoUrl ?? comp.logoUrl ?? '').trim();
+    const safeLogo = (rawLogo.length >= 1 ? rawLogo : '/src/assets/images/logo_nairobi_fintech_1797497965012.jpg').slice(0, 115000);
+
+    const rawCreator = String(existingData.creatorUid ?? comp.creatorUid ?? '').trim();
+    const safeCreatorUid = /^[a-zA-Z0-9_-]{1,128}$/.test(rawCreator) ? rawCreator : auth.currentUser.uid;
+
+    const totalSupply = Math.max(1, Number(existingData.totalSupply ?? comp.totalSupply ?? 1000) || 1000);
+    const circulatingSupply = Math.min(
+      totalSupply,
+      Math.max(0, Number(existingData.circulatingSupply ?? comp.circulatingSupply ?? totalSupply) || 0),
+    );
+    const currentPrice = Math.max(0.01, Number(existingData.currentPrice ?? comp.currentPrice ?? 1) || 1);
+    const prevPrice24h = Math.max(0.01, Number(existingData.prevPrice24h ?? currentPrice) || currentPrice);
+    const volume24h = Math.max(0, Number(existingData.volume24h ?? comp.volume24h ?? 0) || 0);
+    const dividendPoolKsh = Math.max(0, Number(existingData.dividendPoolKsh ?? comp.dividendPoolKsh ?? 0) || 0);
+    const resubmissionCount = Math.max(0, Number(existingData.resubmissionCount ?? comp.resubmissionCount ?? 0) || 0);
+
     const notifId = `ntf-${uuidv4().slice(0, 12)}`;
     const notifType = decision === 'approved' ? 'share_approved' : 'share_declined';
-    const notifTitle =
+    const notifTitle = (
       decision === 'approved'
         ? `${symbol} Share Approved for Trading`
         : decision === 'declined'
           ? `${symbol} Share Listing Declined`
-          : `${symbol} Share Listing Suspended`;
-    const notifMsg =
+          : `${symbol} Share Listing Suspended`
+    ).slice(0, 120);
+    const notifMsg = (
       decision === 'approved'
-        ? `${comp.name} (${symbol}) passed compliance verification and is now live on Markets, Spot Terminal, and DEX Swap.`
-        : `Reason: ${reason.trim()}. You may edit and resubmit ${symbol} from your Dashboard.`;
+        ? `${safeName} (${symbol}) passed compliance verification and is now live on Markets, Spot Terminal, and DEX Swap.`
+        : `Reason: ${reason.trim()}. You may edit and resubmit ${symbol} from your Dashboard.`
+    ).slice(0, 600);
 
     try {
       const batch = writeBatch(db);
-      batch.update(doc(db, 'companies', symbol), {
+      batch.set(companyRef, {
+        symbol,
+        name: safeName,
+        registrationNumber: safeReg,
+        sector: safeSector,
+        description: safeDesc,
+        logoUrl: safeLogo,
+        creatorUid: safeCreatorUid,
         approvalStatus: decision,
         rejectionReason: decision === 'approved' ? '' : reason.trim().slice(0, 500),
         reviewedBy: auth.currentUser.uid,
+        resubmissionCount,
+        totalSupply,
+        circulatingSupply,
+        currentPrice,
+        prevPrice24h,
+        volume24h,
+        dividendPoolKsh,
+        createdAt: existingData.createdAt instanceof Timestamp ? existingData.createdAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'notifications', notifId), {
         id: notifId,
-        userUid: comp.creatorUid,
+        userUid: safeCreatorUid,
         type: notifType,
         title: notifTitle,
         message: notifMsg,
         read: false,
         createdAt: serverTimestamp(),
       });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        `SHARE_${decision.toUpperCase()}`,
+        'share',
+        symbol,
+        decision === 'approved'
+          ? `Approved ${safeName} (${symbol}, Reg ${safeReg})`
+          : `Set ${symbol} to ${decision}. Reason: ${reason.trim()}`,
+      );
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `companies/${symbol}`);
@@ -1162,25 +2071,40 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     pushToast({
       type: decision === 'approved' ? 'success' : 'info',
       title: notifTitle,
-      message: `Owner notified. Listing status set to ${decision}.`,
+      message: `Owner notified & audit log recorded. Status set to ${decision}.`,
     });
     return true;
   },
 
   adminDeleteShare: async (symbol) => {
-    if (!auth.currentUser || get().account.role !== 'admin') return false;
+    const { account, pools } = get();
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     try {
-      await deleteDoc(doc(db, 'companies', symbol));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'companies', symbol));
+      if (pools.some((p) => p.symbol === symbol)) {
+        batch.delete(doc(db, 'pools', symbol));
+      }
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        'SHARE_DELETED',
+        'share',
+        symbol,
+        `Removed suspicious or invalid share listing ${symbol}`,
+      );
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `companies/${symbol}`);
     }
-    get().pushToast({ type: 'info', title: 'Listing Removed', message: `${symbol} permanently removed from K-STOCK.` });
+    get().pushToast({ type: 'info', title: 'Listing Removed', message: `${symbol} permanently removed and logged.` });
     return true;
   },
 
   adminReviewEscrowProvider: async (providerUid, decision, reason) => {
     const { account, pushToast } = get();
-    if (!auth.currentUser || account.role !== 'admin') return false;
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     if (decision === 'rejected' && !reason.trim()) {
       pushToast({ type: 'error', title: 'Reason Required', message: 'Provide a rejection reason for the applicant.' });
       return false;
@@ -1211,6 +2135,15 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         read: false,
         createdAt: serverTimestamp(),
       });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        `PROVIDER_${decision.toUpperCase()}`,
+        'provider',
+        providerUid,
+        `Set FloatLink provider ${providerUid} to ${decision}${reason.trim() ? `: ${reason.trim()}` : ''}`,
+      );
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `escrowProviders/${providerUid}`);
@@ -1219,28 +2152,93 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     pushToast({
       type: decision === 'approved' ? 'success' : 'info',
       title: `Provider ${decision}`,
-      message: 'Applicant notified and marketplace permissions updated.',
+      message: 'Applicant notified, permissions updated, and action logged.',
     });
     return true;
   },
 
   adminUpdateUser: async (targetUid, updates) => {
-    if (!auth.currentUser || get().account.role !== 'admin') return false;
+    const { account } = get();
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     try {
-      await updateDoc(doc(db, 'users', targetUid), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', targetUid), {
         ...updates,
         updatedAt: serverTimestamp(),
       });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        'USER_UPDATED',
+        'user',
+        targetUid,
+        `Updated user account fields: ${JSON.stringify(updates)}`,
+      );
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${targetUid}`);
     }
-    get().pushToast({ type: 'success', title: 'User Updated', message: 'User verification/account state saved.' });
+    get().pushToast({ type: 'success', title: 'User Updated', message: 'User verification/account state saved & logged.' });
+    return true;
+  },
+
+  adminSetAdminPrivilege: async (targetUid, targetEmail, grant) => {
+    const { account, pushToast } = get();
+    if (!auth.currentUser || account.email.toLowerCase() !== PRIMARY_ADMIN_EMAIL) {
+      pushToast({
+        type: 'error',
+        title: 'Super Admin Required',
+        message: `Only ${PRIMARY_ADMIN_EMAIL} can manually grant or revoke administrator privileges.`,
+      });
+      return false;
+    }
+    if (targetEmail.toLowerCase() === PRIMARY_ADMIN_EMAIL && !grant) {
+      pushToast({ type: 'error', title: 'Protected Super Admin', message: 'Primary super admin cannot be revoked.' });
+      return false;
+    }
+
+    try {
+      const batch = writeBatch(db);
+      if (grant) {
+        batch.set(doc(db, 'admins', targetUid), {
+          uid: targetUid,
+          email: targetEmail.slice(0, 160),
+          approvedBy: account.email,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        batch.delete(doc(db, 'admins', targetUid));
+      }
+      batch.update(doc(db, 'users', targetUid), {
+        role: grant ? 'admin' : 'trader',
+        updatedAt: serverTimestamp(),
+      });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        grant ? 'ADMIN_GRANTED' : 'ADMIN_REVOKED',
+        'admin',
+        targetUid,
+        `${grant ? 'Manually approved' : 'Revoked'} admin privileges for ${targetEmail}`,
+      );
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `admins/${targetUid}`);
+    }
+
+    pushToast({
+      type: 'success',
+      title: grant ? 'Admin Approved' : 'Admin Revoked',
+      message: `${targetEmail} ${grant ? 'added to' : 'removed from'} platform administrators.`,
+    });
     return true;
   },
 
   adminResolveDispute: async (disputeId, status, adminNotes, resolution) => {
     const { account, disputes, pushToast } = get();
-    if (!auth.currentUser || account.role !== 'admin') return false;
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     const dispute = disputes.find((d) => d.id === disputeId);
     if (!dispute) return false;
 
@@ -1262,22 +2260,47 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         read: false,
         createdAt: serverTimestamp(),
       });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        `DISPUTE_${status.toUpperCase()}`,
+        'dispute',
+        disputeId,
+        `Updated dispute ${disputeId} (${dispute.userEmail}) to ${status}: ${resolution.trim() || adminNotes.trim() || 'Updated'}`,
+      );
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `disputes/${disputeId}`);
     }
 
-    pushToast({ type: 'success', title: 'Dispute Updated', message: `Ticket ${disputeId} marked ${status}.` });
+    pushToast({ type: 'success', title: 'Dispute Updated', message: `Ticket ${disputeId} marked ${status} & logged.` });
     return true;
   },
 
   adminUpdateFeeConfig: async (nextConfig) => {
-    if (!auth.currentUser || get().account.role !== 'admin') return false;
+    const { account } = get();
+    if (!auth.currentUser || !hasAdminAuthority(account)) return false;
     try {
-      await updateDoc(doc(db, 'platform', 'feeConfig'), {
-        ...nextConfig,
-        updatedAt: serverTimestamp(),
-      });
+      const batch = writeBatch(db);
+      batch.set(
+        doc(db, 'platform', 'feeConfig'),
+        {
+          ...nextConfig,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        'FEE_CONFIG_UPDATED',
+        'platform',
+        'feeConfig',
+        `Updated fees: Listing KSH ${nextConfig.listingFeeKsh}, Swap ${(nextConfig.swapFeeRate * 100).toFixed(3)}%, CLOB ${(nextConfig.clobSpreadRate * 100).toFixed(3)}%, Escrow KSH ${nextConfig.escrowApplicationFeeKsh}`,
+      );
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'platform/feeConfig');
     }
@@ -1286,8 +2309,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   },
 
   adminBurnRevenue: async (amountKsh) => {
-    const { treasury, isAuthenticated, pushToast } = get();
-    if (!isAuthenticated || !auth.currentUser) return false;
+    const { account, treasury, isAuthenticated, pushToast } = get();
+    if (!isAuthenticated || !auth.currentUser || !hasAdminAuthority(account)) return false;
     if (!Number.isFinite(amountKsh) || amountKsh <= 0 || amountKsh > treasury.treasuryBalanceKsh) {
       pushToast({ type: 'error', title: 'Invalid Burn Amount', message: 'Amount exceeds current Treasury Revenue balance.' });
       return false;
@@ -1302,13 +2325,24 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     );
 
     try {
-      await updateDoc(doc(db, 'platform', 'treasury'), {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'platform', 'treasury'), {
         treasuryBalanceKsh: nextTreasuryBal,
         burnedRevenueKsh: nextBurned,
         circulatingSupplyKsh: nextCirculating,
         availableCapKsh: nextAvailable,
         updatedAt: serverTimestamp(),
       });
+      appendAuditLog(
+        batch,
+        auth.currentUser.uid,
+        account.email,
+        'TREASURY_BURN',
+        'platform',
+        'treasury',
+        `Burned KSH ${amountKsh.toLocaleString()} treasury revenue back into Available Cap`,
+      );
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'platform/treasury');
     }
@@ -1323,7 +2357,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
 
   adminTransferCap: async (amountKsh, recipientLabel) => {
     const { account, treasury, isAuthenticated, pushToast } = get();
-    if (!isAuthenticated || !auth.currentUser) return false;
+    if (!isAuthenticated || !auth.currentUser || !hasAdminAuthority(account)) return false;
     if (!Number.isFinite(amountKsh) || amountKsh <= 0 || amountKsh > treasury.availableCapKsh) {
       pushToast({ type: 'error', title: 'Invalid Cap Transfer', message: 'Amount exceeds Available KSH Cap.' });
       return false;
@@ -1347,6 +2381,15 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
+      appendAuditLog(
+        batch,
+        uid,
+        account.email,
+        'CAP_TRANSFER',
+        'platform',
+        'treasury',
+        `Allocated KSH ${amountKsh.toLocaleString()} from Cap Fund to ${recipientLabel}`,
+      );
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'platform/treasury');
@@ -1360,6 +2403,32 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     return true;
   },
 }));
+
+function hasAdminAuthority(account: UserAccount): boolean {
+  return account.role === 'admin' || account.email.toLowerCase() === PRIMARY_ADMIN_EMAIL;
+}
+
+function appendAuditLog(
+  batch: WriteBatch,
+  adminUid: string,
+  adminEmail: string,
+  action: string,
+  targetType: AdminAuditLog['targetType'],
+  targetId: string,
+  details: string,
+) {
+  const logId = `log-${uuidv4().slice(0, 12)}`;
+  batch.set(doc(db, 'adminAuditLogs', logId), {
+    id: logId,
+    adminUid,
+    adminEmail: (adminEmail || PRIMARY_ADMIN_EMAIL).slice(0, 160),
+    action: action.slice(0, 80),
+    targetType,
+    targetId: targetId.slice(0, 128),
+    details: details.slice(0, 600),
+    createdAt: serverTimestamp(),
+  });
+}
 
 async function updateDocOrSetDispute(
   disputeId: string,

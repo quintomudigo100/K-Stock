@@ -227,6 +227,92 @@ export interface TechnicalAnalysisSummary {
   resistanceLevel: number;
 }
 
+export interface AdminAuditLog {
+  id: string;
+  adminUid: string;
+  adminEmail: string;
+  action: string;
+  targetType: 'share' | 'user' | 'provider' | 'dispute' | 'platform' | 'admin';
+  targetId: string;
+  details: string;
+  createdAt: string;
+}
+
+export type TradeSettlementState =
+  | 'CREATED'
+  | 'VALIDATING'
+  | 'ASSET_LOCKED'
+  | 'MATCHING'
+  | 'EXECUTING'
+  | 'SETTLING'
+  | 'BALANCE_UPDATED'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'ROLLBACK'
+  | 'RETRY';
+
+export interface PendingSettlement {
+  id: string;
+  tradeId: string;
+  orderId: string;
+  senderUid: string;
+  recipientUid: string;
+  symbol: string;
+  creditKsh: number;
+  creditShares: number;
+  execPrice: number;
+  claimed: boolean;
+  createdAt: string;
+}
+
+export type WalletTransferStatus =
+  | 'Pending'
+  | 'Processing'
+  | 'Completed'
+  | 'Failed'
+  | 'Reversed';
+
+export interface WalletTransfer {
+  id: string;
+  senderUid: string;
+  senderEmail: string;
+  recipientUid: string;
+  recipientEmail: string;
+  amountKsh: number;
+  status: WalletTransferStatus;
+  idempotencyKey: string;
+  errorReason: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TradingBusTopic =
+  | 'trade.created'
+  | 'trade.validated'
+  | 'trade.executed'
+  | 'trade.completed'
+  | 'balance.updated'
+  | 'wallet.updated'
+  | 'liquidity.updated'
+  | 'price.updated'
+  | 'wallet.transfer.created'
+  | 'wallet.sender.debited'
+  | 'wallet.receiver.credited'
+  | 'wallet.transfer.completed'
+  | 'wallet.transfer.failed'
+  | 'wallet.transfer.reversed';
+
+export interface TradingBusEvent {
+  id: string;
+  topic: TradingBusTopic;
+  symbol: string;
+  message: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export const PRIMARY_ADMIN_EMAIL = 'mudigoomondi@gmail.com';
+
 export const BLUEPRINT_CONSTRAINTS = {
   MAX_CAP_KSH: 10_000_000_000_000,
   STOCK_CREATION_FEE_KSH: 1_000,
@@ -235,7 +321,7 @@ export const BLUEPRINT_CONSTRAINTS = {
   SWAP_FEE_RATE: 0.001, // 0.1%
   SWAP_TREASURY_SHARE: 0.7, // 70%
   SWAP_SHAREHOLDER_SHARE: 0.3, // 30%
-  CLOB_SPREAD_FEE_RATE: 0.0005, // 0.05%
+  CLOB_SPREAD_FEE_RATE: 0.001, // 0.1% spot trading spread
   DIVIDEND_UNLOCK_MS: 24 * 60 * 60 * 1000, // 24 hours
   SYMBOL_PATTERN: /^[A-Z0-9]{2,10}$/,
   ID_PATTERN: /^[a-zA-Z0-9_-]{1,128}$/,

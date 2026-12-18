@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type * as echarts from 'echarts';
 import {
+  Activity,
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
@@ -16,15 +17,16 @@ import {
 import { CompanyAvatar } from '../components/CompanyAvatar';
 import { EChartsPanel } from '../components/EChartsPanel';
 import { useExchangeStore } from '../store/useExchangeStore';
-import type {
-  CompanyStock,
-  DisputeStatus,
-  KycStatus,
-  ShareApprovalStatus,
+import {
+  PRIMARY_ADMIN_EMAIL,
+  type CompanyStock,
+  type DisputeStatus,
+  type KycStatus,
+  type ShareApprovalStatus,
 } from '../types/exchange';
 import { formatCompactKsh, formatKsh } from '../utils/formatters';
 
-type AdminTab = 'shares' | 'revenue' | 'users' | 'disputes' | 'providers';
+type AdminTab = 'shares' | 'revenue' | 'users' | 'disputes' | 'providers' | 'audit';
 
 export function AdminPage() {
   const {
@@ -33,14 +35,17 @@ export function AdminPage() {
     treasury,
     feeConfig,
     companies,
+    orders,
     trades,
     escrowProviders,
     escrowTransactions,
     disputes,
+    auditLogs,
     adminReviewShare,
     adminDeleteShare,
     adminReviewEscrowProvider,
     adminUpdateUser,
+    adminSetAdminPrivilege,
     adminResolveDispute,
     adminUpdateFeeConfig,
     adminBurnRevenue,
@@ -72,6 +77,9 @@ export function AdminPage() {
   const [providerReasons, setProviderReasons] = useState<Record<string, string>>({});
   const [processing, setProcessing] = useState(false);
 
+  const isSuperAdmin = account.email.toLowerCase() === PRIMARY_ADMIN_EMAIL;
+  const isAdmin = isSuperAdmin || account.role === 'admin';
+
   const revenueChartOption = useMemo<echarts.EChartsOption>(
     () => ({
       backgroundColor: 'transparent',
@@ -97,6 +105,47 @@ export function AdminPage() {
     }),
     [treasury],
   );
+
+  const volumeBySymbolOption = useMemo<echarts.EChartsOption>(() => {
+    const volMap = new Map<string, number>();
+    trades.forEach((t) => {
+      volMap.set(t.symbol, (volMap.get(t.symbol) ?? 0) + t.totalKsh);
+    });
+    const entries = Array.from(volMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8);
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#11161F',
+        borderColor: '#232B38',
+        textStyle: { color: '#E6EDF3', fontFamily: 'JetBrains Mono' },
+      },
+      grid: { left: 48, right: 16, top: 18, bottom: 28 },
+      xAxis: {
+        type: 'category',
+        data: entries.map(([sym]) => sym),
+        axisLine: { lineStyle: { color: '#232B38' } },
+        axisLabel: { color: '#94A3B8', fontFamily: 'JetBrains Mono' },
+      },
+      yAxis: {
+        type: 'value',
+        splitLine: { lineStyle: { color: '#1A222E' } },
+        axisLabel: { color: '#64748B', fontFamily: 'JetBrains Mono' },
+      },
+      series: [
+        {
+          name: 'Executed Volume (KSH)',
+          type: 'bar',
+          data: entries.map(([, val]) => Math.round(val)),
+          barWidth: '40%',
+          itemStyle: { color: '#10B981', borderRadius: [3, 3, 0, 0] },
+        },
+      ],
+    };
+  }, [trades]);
 
   const filteredShares = useMemo(() => {
     if (shareFilter === 'all') return companies;
@@ -170,13 +219,23 @@ export function AdminPage() {
     );
   }, [allUsers, userSearch]);
 
-  if (account.role !== 'admin') {
+  const totalTradeVolumeKsh = useMemo(
+    () => trades.reduce((sum, t) => sum + t.totalKsh, 0),
+    [trades],
+  );
+
+  const totalEscrowVolumeKsh = useMemo(
+    () => escrowTransactions.reduce((sum, tx) => sum + tx.kshAmount, 0),
+    [escrowTransactions],
+  );
+
+  if (!isAdmin) {
     return (
       <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-10 text-center space-y-3 max-w-xl mx-auto">
         <Lock className="w-8 h-8 text-amber-400 mx-auto" />
         <h1 className="text-lg font-bold text-white">Administrator Authorization Required</h1>
-        <p className="text-xs text-slate-400">
-          Share approvals, user KYC governance, dispute resolution, funding provider approvals, and platform fee controls are restricted to K-STOCK administrators.
+        <p className="text-xs text-slate-400 leading-relaxed">
+          Critical K-STOCK governance controls are permanently assigned to the primary super administrator (<span className="font-mono text-amber-300">{PRIMARY_ADMIN_EMAIL}</span>) and manually approved platform administrators.
         </p>
       </div>
     );
@@ -234,20 +293,26 @@ export function AdminPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-white">K-STOCK Admin Governance & Compliance Console</h1>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-xl font-bold text-white">K-STOCK Admin Governance & Compliance Console</h1>
+            <span className="text-[11px] font-mono text-amber-400">
+              {isSuperAdmin ? 'SUPER ADMIN' : 'APPROVED ADMIN'} · {account.email}
+            </span>
+          </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Share Approvals · Revenue & Fee Config · User Verification · Dispute Resolution · FloatLink Providers
+            Share Approvals · Revenue & Fee Config · User Verification · Dispute Resolution · FloatLink Providers · Audit Trail
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1 p-1 bg-[#11161F] border border-[#1E2633] rounded-md">
           {(
             [
-              { id: 'shares', label: `Shares (${pendingShareCount} pending)`, icon: Sliders },
-              { id: 'revenue', label: 'Revenue & Cap', icon: Flame },
+              { id: 'shares', label: `Shares (${pendingShareCount})`, icon: Sliders },
+              { id: 'revenue', label: 'Revenue & Fees', icon: Flame },
               { id: 'users', label: `Users (${allUsers.length})`, icon: Users },
               { id: 'disputes', label: `Disputes (${openDisputeCount})`, icon: MessageSquareWarning },
               { id: 'providers', label: `Providers (${pendingProviderCount})`, icon: Shield },
+              { id: 'audit', label: `Analytics & Logs (${auditLogs.length})`, icon: Activity },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -705,13 +770,15 @@ export function AdminPage() {
         </div>
       )}
 
-      {/* TAB 3: USER MANAGEMENT */}
+      {/* TAB 3: USER MANAGEMENT & ADMIN APPROVALS */}
       {activeTab === 'users' && (
         <div className="bg-[#11161F] border border-[#1E2633] rounded-lg overflow-hidden">
           <div className="px-5 py-4 border-b border-[#1E2633] flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-white">Registered Users & KYC Verification</h2>
-              <p className="text-xs text-slate-400">Review user balances, activity, verification state, and account locks</p>
+              <h2 className="text-base font-semibold text-white">Registered Users, KYC & Admin Access</h2>
+              <p className="text-xs text-slate-400">
+                Primary Super Admin ({PRIMARY_ADMIN_EMAIL}) is permanently authorized and controls manual admin approvals
+              </p>
             </div>
             <input
               type="text"
@@ -736,6 +803,7 @@ export function AdminPage() {
               <tbody className="divide-y divide-[#1E2633]">
                 {filteredUsers.map((u) => {
                   const userListings = companies.filter((c) => c.creatorUid === u.uid).length;
+                  const isRowSuperAdmin = u.email.toLowerCase() === PRIMARY_ADMIN_EMAIL;
                   return (
                     <tr key={u.uid} className="hover:bg-[#161D27]">
                       <td className="py-3 px-4">
@@ -761,7 +829,7 @@ export function AdminPage() {
                         </select>
                       </td>
                       <td className="py-3 px-4 text-center font-mono uppercase text-amber-300">
-                        {u.role}
+                        {isRowSuperAdmin ? 'super admin' : u.role}
                       </td>
                       <td className="py-3 px-4 text-center font-semibold">
                         <span className={u.isFrozen ? 'text-rose-400' : 'text-emerald-400'}>
@@ -769,24 +837,24 @@ export function AdminPage() {
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right space-x-2">
-                        <button
-                          type="button"
-                          onClick={() => adminUpdateUser(u.uid, { isFrozen: !u.isFrozen })}
-                          className="px-2.5 py-1 bg-[#161D27] hover:bg-[#1E2633] border border-[#232B38] rounded text-slate-200"
-                        >
-                          {u.isFrozen ? 'Unfreeze' : 'Freeze'}
-                        </button>
-                        {u.email !== 'mudigoomondi@gmail.com' && (
+                        {!isRowSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => adminUpdateUser(u.uid, { isFrozen: !u.isFrozen })}
+                            className="px-2.5 py-1 bg-[#161D27] hover:bg-[#1E2633] border border-[#232B38] rounded text-slate-200"
+                          >
+                            {u.isFrozen ? 'Unfreeze' : 'Freeze'}
+                          </button>
+                        )}
+                        {isSuperAdmin && !isRowSuperAdmin && (
                           <button
                             type="button"
                             onClick={() =>
-                              adminUpdateUser(u.uid, {
-                                role: u.role === 'admin' ? 'trader' : 'admin',
-                              })
+                              adminSetAdminPrivilege(u.uid, u.email, u.role !== 'admin')
                             }
                             className="px-2.5 py-1 bg-[#161D27] hover:bg-[#1E2633] border border-[#232B38] rounded text-amber-300"
                           >
-                            {u.role === 'admin' ? 'Set Trader' : 'Grant Admin'}
+                            {u.role === 'admin' ? 'Revoke Admin' : 'Approve Admin'}
                           </button>
                         )}
                       </td>
@@ -859,7 +927,6 @@ export function AdminPage() {
                   {activeDispute.description}
                 </div>
 
-                {/* User Transaction Audit */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                   <div className="p-3 bg-[#0B0F15] border border-[#1E2633] rounded space-y-1.5">
                     <div className="font-semibold text-slate-300">
@@ -1057,6 +1124,142 @@ export function AdminPage() {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 6: PLATFORM ANALYTICS, TRANSACTIONS & SECURITY AUDIT LOGS */}
+      {activeTab === 'audit' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5">
+              <div className="text-xs text-slate-400">Platform Trade Volume</div>
+              <div className="text-xl font-mono font-bold text-emerald-400 mt-1.5 tabular-nums">
+                {formatCompactKsh(totalTradeVolumeKsh)}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">{trades.length} executed trades</div>
+            </div>
+            <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5">
+              <div className="text-xs text-slate-400">FloatLink Escrow Settled</div>
+              <div className="text-xl font-mono font-bold text-white mt-1.5 tabular-nums">
+                {formatCompactKsh(totalEscrowVolumeKsh)}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">{escrowTransactions.length} settlements</div>
+            </div>
+            <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5">
+              <div className="text-xs text-slate-400">CLOB Orders Tracked</div>
+              <div className="text-xl font-mono font-bold text-amber-400 mt-1.5 tabular-nums">
+                {orders.length}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                {orders.filter((o) => o.status === 'Open' || o.status === 'Partially Filled').length} currently resting
+              </div>
+            </div>
+            <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5">
+              <div className="text-xs text-slate-400">Admin Security Logs</div>
+              <div className="text-xl font-mono font-bold text-slate-100 mt-1.5 tabular-nums">
+                {auditLogs.length}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">Immutable governance trail</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-5 bg-[#11161F] border border-[#1E2633] rounded-lg p-5">
+              <h2 className="text-base font-semibold text-white mb-1">Volume by Listed Asset</h2>
+              <p className="text-xs text-slate-400 mb-2">Total executed KSH volume per ticker</p>
+              {trades.length === 0 ? (
+                <div className="h-[220px] flex items-center justify-center text-xs text-slate-500">
+                  No executed trades recorded yet.
+                </div>
+              ) : (
+                <EChartsPanel option={volumeBySymbolOption} height={220} />
+              )}
+            </div>
+
+            <div className="lg:col-span-7 bg-[#11161F] border border-[#1E2633] rounded-lg p-5 overflow-hidden">
+              <h2 className="text-base font-semibold text-white mb-3">Recent Platform Transactions</h2>
+              <div className="overflow-x-auto max-h-[240px]">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-slate-400 border-b border-[#1E2633]">
+                      <th className="py-2 text-left font-medium">Stock</th>
+                      <th className="py-2 text-left font-medium">Venue</th>
+                      <th className="py-2 text-right font-medium">Qty</th>
+                      <th className="py-2 text-right font-medium">Total KSH</th>
+                      <th className="py-2 text-right font-medium">Fee KSH</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1E2633]/60 font-mono tabular-nums">
+                    {trades.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-slate-500 font-sans">
+                          No executed transactions yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      trades.slice(0, 15).map((t) => (
+                        <tr key={t.id}>
+                          <td className="py-2 text-white font-semibold">{t.symbol}</td>
+                          <td className="py-2 text-slate-400">{t.executionType} · {t.side.toUpperCase()}</td>
+                          <td className="py-2 text-right text-slate-300">{t.quantity.toLocaleString()}</td>
+                          <td className="py-2 text-right text-slate-100">{formatKsh(t.totalKsh)}</td>
+                          <td className="py-2 text-right text-emerald-400">{formatKsh(t.feeKsh)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-[#11161F] border border-[#1E2633] rounded-lg overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#1E2633] flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-white">Immutable Admin Security Audit Log</h2>
+                <p className="text-xs text-slate-400">
+                  Every share review, user governance change, fee update, cap allocation, and admin approval is permanently recorded
+                </p>
+              </div>
+              <span className="text-xs font-mono text-slate-400">{auditLogs.length} entries</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-slate-400 border-b border-[#1E2633] bg-[#0D1117]">
+                    <th className="py-3 px-4 text-left font-medium">Timestamp</th>
+                    <th className="py-3 px-4 text-left font-medium">Administrator</th>
+                    <th className="py-3 px-4 text-left font-medium">Action</th>
+                    <th className="py-3 px-4 text-left font-medium">Target</th>
+                    <th className="py-3 px-4 text-left font-medium">Audit Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2633]">
+                  {auditLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-slate-500">
+                        No administrative actions recorded yet. Actions performed in this console appear here immediately.
+                      </td>
+                    </tr>
+                  ) : (
+                    auditLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-[#161D27]">
+                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                          {new Date(log.createdAt).toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-amber-300">{log.adminEmail}</td>
+                        <td className="py-2.5 px-4 font-mono text-white font-semibold">{log.action}</td>
+                        <td className="py-2.5 px-4 font-mono text-slate-300">
+                          {log.targetType}:{log.targetId}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-300">{log.details}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
     </div>

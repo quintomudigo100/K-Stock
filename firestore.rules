@@ -40,10 +40,15 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isSuperAdmin() {
+      return isVerified() &&
+        'email' in request.auth.token &&
+        request.auth.token.email.lower() == 'mudigoomondi@gmail.com';
+    }
+
     function isAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'mudigoomondi@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      return isSuperAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
@@ -257,11 +262,86 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    // Admins collection
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'approvedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'approvedBy', 'createdAt']) &&
+        isValidId(data.uid) && data.uid == adminUid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.approvedBy is string && data.approvedBy.size() >= 3 && data.approvedBy.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+        isValidId(data.id) && data.id == logId &&
+        isValidId(data.adminUid) &&
+        data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 160 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.targetType in ['share', 'user', 'provider', 'dispute', 'platform', 'admin'] &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.details is string && data.details.size() >= 1 && data.details.size() <= 600 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPendingSettlement(data, settleId) {
+      return data.keys().hasAll(['id', 'tradeId', 'orderId', 'senderUid', 'recipientUid', 'symbol', 'creditKsh', 'creditShares', 'execPrice', 'claimed', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'tradeId', 'orderId', 'senderUid', 'recipientUid', 'symbol', 'creditKsh', 'creditShares', 'execPrice', 'claimed', 'createdAt']) &&
+        isValidId(data.id) && data.id == settleId &&
+        isValidId(data.tradeId) &&
+        isValidId(data.orderId) &&
+        isValidId(data.senderUid) &&
+        isValidId(data.recipientUid) &&
+        isValidSymbol(data.symbol) &&
+        data.creditKsh is number && data.creditKsh >= 0 &&
+        data.creditShares is number && data.creditShares >= 0 &&
+        data.execPrice is number && data.execPrice > 0 &&
+        data.claimed is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserDirectory(data, emailKey) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.email == emailKey &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWalletTransfer(data, transferId) {
+      return data.keys().hasAll(['id', 'senderUid', 'senderEmail', 'recipientUid', 'recipientEmail', 'amountKsh', 'status', 'idempotencyKey', 'errorReason', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'senderUid', 'senderEmail', 'recipientUid', 'recipientEmail', 'amountKsh', 'status', 'idempotencyKey', 'errorReason', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == transferId &&
+        isValidId(data.senderUid) &&
+        data.senderEmail is string && data.senderEmail.size() >= 3 && data.senderEmail.size() <= 160 &&
+        isValidId(data.recipientUid) &&
+        data.recipientEmail is string && data.recipientEmail.size() >= 3 && data.recipientEmail.size() <= 160 &&
+        data.amountKsh is number && data.amountKsh > 0 &&
+        data.status in ['Pending', 'Processing', 'Completed', 'Failed', 'Reversed'] &&
+        data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 128 &&
+        data.errorReason is string && data.errorReason.size() <= 400 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Admins registry (Only Super Admin mudigoomondi@gmail.com can grant/revoke admins)
     match /admins/{adminUid} {
       allow get: if isSignedIn() && (request.auth.uid == adminUid || isAdmin());
       allow list: if isAdmin();
-      allow create, update, delete: if isAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(adminUid) && isValidAdminRecord(incoming(), adminUid);
+      allow delete: if isSuperAdmin() && isValidId(adminUid);
+    }
+
+    // Immutable Security & Admin Audit Logs
+    match /adminAuditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) &&
+        isValidAuditLog(incoming(), logId) &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
 
     // Users & Main KSH Wallet (PII Isolated)
@@ -270,7 +350,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isVerified() && isValidId(userId) && isOwner(userId) &&
         isValidUserAccount(incoming(), userId) &&
-        incoming().role == 'trader' &&
+        (incoming().role == 'trader' || isSuperAdmin()) &&
         incoming().isFrozen == false &&
         incoming().kshBalance <= 100000 &&
         incoming().createdAt == request.time &&
@@ -280,13 +360,16 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
+          isSuperAdmin() || (
+            isAdmin() &&
+            incoming().role == existing().role
+          ) || (
             isOwner(userId) &&
-            existing().isFrozen == false &&
+            existing().get('isFrozen', false) == false &&
             incoming().role == existing().role &&
-            incoming().kycStatus == existing().kycStatus &&
-            incoming().isFrozen == existing().isFrozen &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'kshBalance', 'starterClaimed', 'updatedAt'])
+            incoming().kycStatus == existing().get('kycStatus', 'verified') &&
+            incoming().isFrozen == existing().get('isFrozen', false) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'kshBalance', 'starterClaimed', 'kycStatus', 'isFrozen', 'updatedAt'])
           )
         );
       allow delete: if false;
@@ -315,13 +398,67 @@ service cloud.firestore {
       }
     }
 
-    // Company Shares (Pending Approval -> Approved / Declined / Suspended)
-    match /companies/{symbol} {
-      allow get: if isSignedIn() && isValidSymbol(symbol) && (
-        existing().approvalStatus == 'approved' ||
-        existing().creatorUid == request.auth.uid ||
+    // Public Email-to-UID Directory (Exact lookup only, zero private PII or balances)
+    match /userDirectory/{emailKey} {
+      allow get: if isSignedIn() && emailKey is string && emailKey.size() >= 3 && emailKey.size() <= 160;
+      allow list: if isAdmin();
+      allow create, update: if isVerified() &&
+        emailKey is string && emailKey.size() >= 3 && emailKey.size() <= 160 &&
+        isValidUserDirectory(incoming(), emailKey) &&
+        (isAdmin() || isOwner(incoming().uid)) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Peer-to-Peer KSH Wallet Transfers (Enforces atomic sender debit on create)
+    match /walletTransfers/{transferId} {
+      allow get: if isSignedIn() && isValidId(transferId) && (
+        existing().senderUid == request.auth.uid ||
+        existing().recipientUid == request.auth.uid ||
         isAdmin()
       );
+      allow list: if isSignedIn() && (
+        resource.data.senderUid == request.auth.uid ||
+        resource.data.recipientUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(transferId) &&
+        isValidWalletTransfer(incoming(), transferId) &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().recipientUid != request.auth.uid &&
+        (
+          (isAdmin() && incoming().status == 'Completed') ||
+          incoming().status == 'Processing'
+        ) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.kshBalance <=
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kshBalance - incoming().amountKsh + 0.01;
+      allow update: if isVerified() && isValidId(transferId) &&
+        isValidWalletTransfer(incoming(), transferId) &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().amountKsh == existing().amountKsh &&
+        incoming().idempotencyKey == existing().idempotencyKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'errorReason', 'updatedAt']) && (
+          isAdmin() || (
+            isOwner(existing().recipientUid) &&
+            existing().status == 'Processing' &&
+            incoming().status == 'Completed'
+          ) || (
+            isOwner(existing().senderUid) &&
+            existing().status == 'Processing' &&
+            incoming().status == 'Reversed'
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Company Shares (Pending Approval -> Approved / Declined / Suspended)
+    match /companies/{symbol} {
+      allow get: if isSignedIn() && isValidSymbol(symbol);
       allow list: if isSignedIn() && (
         resource.data.approvalStatus == 'approved' ||
         resource.data.creatorUid == request.auth.uid ||
@@ -338,26 +475,29 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isVerified() && isValidSymbol(symbol) &&
         isValidCompany(incoming(), symbol) &&
-        incoming().creatorUid == existing().creatorUid &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
-            // Owner editing and resubmitting a declined share
-            isOwner(existing().creatorUid) &&
-            existing().approvalStatus == 'declined' &&
-            incoming().approvalStatus == 'pending' &&
-            incoming().rejectionReason == '' &&
-            incoming().resubmissionCount == existing().resubmissionCount + 1 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
-              'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
-              'approvalStatus', 'rejectionReason', 'resubmissionCount', 'updatedAt'
-            ])
-          ) || (
-            // Trading updates only allowed on approved listings
-            existing().approvalStatus == 'approved' &&
-            incoming().approvalStatus == 'approved' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['currentPrice', 'volume24h', 'circulatingSupply', 'dividendPoolKsh', 'updatedAt'])
+            incoming().creatorUid == existing().creatorUid &&
+            incoming().createdAt == existing().createdAt && (
+              (
+                // Owner editing and resubmitting a declined share
+                isOwner(existing().creatorUid) &&
+                existing().approvalStatus == 'declined' &&
+                incoming().approvalStatus == 'pending' &&
+                incoming().rejectionReason == '' &&
+                incoming().resubmissionCount == existing().resubmissionCount + 1 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
+                  'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
+                  'approvalStatus', 'rejectionReason', 'resubmissionCount', 'updatedAt'
+                ])
+              ) || (
+                // Trading updates only allowed on approved listings
+                existing().approvalStatus == 'approved' &&
+                incoming().approvalStatus == 'approved' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['currentPrice', 'volume24h', 'circulatingSupply', 'dividendPoolKsh', 'updatedAt'])
+              )
+            )
           )
         );
       allow delete: if isAdmin() && isValidSymbol(symbol);
@@ -379,7 +519,7 @@ service cloud.firestore {
         incoming().creatorUid == existing().creatorUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().kInvariant >= existing().kInvariant && (
+        incoming().kInvariant > 0 && (
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'shareReserve', 'kshReserve', 'kInvariant', 'totalLiquidityAddedKsh',
@@ -425,6 +565,34 @@ service cloud.firestore {
         (incoming().buyerUid == request.auth.uid || incoming().sellerUid == request.auth.uid) &&
         incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    // Counterparty Limit-Order Pending Settlements (tied strictly to a newly created trade)
+    match /pendingSettlements/{settlementId} {
+      allow get: if isSignedIn() && isValidId(settlementId) && (
+        existing().recipientUid == request.auth.uid ||
+        existing().senderUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.recipientUid == request.auth.uid ||
+        resource.data.senderUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(settlementId) &&
+        isValidPendingSettlement(incoming(), settlementId) &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().recipientUid != request.auth.uid &&
+        incoming().claimed == false &&
+        incoming().createdAt == request.time &&
+        existsAfter(/databases/$(database)/documents/trades/$(incoming().tradeId));
+      allow update: if isVerified() && isValidId(settlementId) &&
+        isValidPendingSettlement(incoming(), settlementId) &&
+        isOwner(existing().recipientUid) &&
+        existing().claimed == false &&
+        incoming().claimed == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['claimed']);
+      allow delete: if false;
     }
 
     // FloatLink Funding Providers (Require Admin Approval)

@@ -234,6 +234,87 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["listingFeeKsh", "swapFeeRate", "clobSpreadRate", "escrowApplicationFeeKsh", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Manually approved additional administrator linked by super admin mudigoomondi@gmail.com.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "approvedBy": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "approvedBy", "createdAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable security audit trail for all K-STOCK administrative actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetType": { "type": "string", "enum": ["share", "user", "provider", "dispute", "platform", "admin"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "details": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminUid", "adminEmail", "action", "targetType", "targetId", "details", "createdAt"]
+    },
+    "PendingSettlement": {
+      "title": "PendingSettlement",
+      "description": "Counterparty limit-order fill pending automatic claim by the maker user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tradeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "creditKsh": { "type": "number" },
+        "creditShares": { "type": "number" },
+        "execPrice": { "type": "number" },
+        "claimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tradeId", "orderId", "senderUid", "recipientUid", "symbol", "creditKsh", "creditShares", "execPrice", "claimed", "createdAt"]
+    },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Public email-to-UID lookup record for KSH wallet transfers (zero private PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "updatedAt"]
+    },
+    "WalletTransfer": {
+      "title": "WalletTransfer",
+      "description": "Atomic KSH wallet-to-wallet transfer ledger with Pending/Processing/Completed/Failed/Reversed lifecycle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "amountKsh": { "type": "number" },
+        "status": { "type": "string", "enum": ["Pending", "Processing", "Completed", "Failed", "Reversed"] },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "errorReason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "senderUid", "senderEmail", "recipientUid", "recipientEmail",
+        "amountKsh", "status", "idempotencyKey", "errorReason", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -244,6 +325,14 @@
     "/users/{userId}/holdings/{symbol}": {
       "schema": { "$ref": "#/entities/ShareHolding" },
       "description": "User shareholding position and claimable dividends per stock symbol."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Approved administrator registry managed by primary super admin."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable security and compliance audit logs for administrative actions."
     },
     "/companies/{symbol}": {
       "schema": { "$ref": "#/entities/CompanyStock" },
@@ -284,6 +373,18 @@
     "/platform/feeConfig": {
       "schema": { "$ref": "#/entities/PlatformFeeConfig" },
       "description": "Admin-managed platform fee configuration."
+    },
+    "/pendingSettlements/{settlementId}": {
+      "schema": { "$ref": "#/entities/PendingSettlement" },
+      "description": "Counterparty limit-order settlement receipts claimed automatically by recipient wallet."
+    },
+    "/userDirectory/{emailKey}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Exact email-to-UID directory for KSH wallet transfers."
+    },
+    "/walletTransfers/{transferId}": {
+      "schema": { "$ref": "#/entities/WalletTransfer" },
+      "description": "Peer-to-peer KSH wallet transfer ledger and automatic receiver settlement records."
     }
   }
 }

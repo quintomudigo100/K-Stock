@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import {
   collection,
   deleteDoc,
@@ -8,14 +9,17 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
+  updateDoc,
   where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
+import { tradingEventBus } from '../engines/tradingEventBus';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   INITIAL_FEE_CONFIG,
@@ -23,19 +27,22 @@ import {
   LEGACY_DEMO_REG_NUMBERS,
   LEGACY_DEMO_SYMBOLS,
 } from '../data/seedMarket';
-import type {
-  ClobOrder,
-  CompanyStock,
-  DisputeTicket,
-  EscrowProvider,
-  EscrowTransaction,
-  LiquidityPool,
-  PlatformFeeConfig,
-  PlatformTreasury,
-  ShareHolding,
-  TradeExecution,
-  UserAccount,
-  UserNotification,
+import {
+  PRIMARY_ADMIN_EMAIL,
+  type AdminAuditLog,
+  type ClobOrder,
+  type CompanyStock,
+  type DisputeTicket,
+  type EscrowProvider,
+  type EscrowTransaction,
+  type LiquidityPool,
+  type PlatformFeeConfig,
+  type PlatformTreasury,
+  type ShareHolding,
+  type TradeExecution,
+  type UserAccount,
+  type UserNotification,
+  type WalletTransfer,
 } from '../types/exchange';
 
 function tsToIso(val: unknown): string {
@@ -55,14 +62,27 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
     handleFirestoreError(err, OperationType.GET, `users/${uid}`);
   }
 
-  const isBootAdmin = firebaseUser.email === 'mudigoomondi@gmail.com' && firebaseUser.emailVerified;
+  const isSuperAdminEmail =
+    firebaseUser.email?.toLowerCase() === PRIMARY_ADMIN_EMAIL && firebaseUser.emailVerified;
+
+  let isManualAdmin = false;
+  if (!isSuperAdminEmail && firebaseUser.emailVerified) {
+    try {
+      const adminSnap = await getDoc(doc(db, 'admins', uid));
+      isManualAdmin = adminSnap.exists();
+    } catch {
+      isManualAdmin = false;
+    }
+  }
+
+  const effectiveIsAdmin = isSuperAdminEmail || isManualAdmin;
 
   if (!userSnap.exists()) {
     const newAccount = {
       uid,
       displayName: (firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Kenya Trader').slice(0, 100),
       email: (firebaseUser.email || 'trader@kstock.co.ke').slice(0, 160),
-      role: 'trader' as const,
+      role: effectiveIsAdmin ? ('admin' as const) : ('trader' as const),
       kycStatus: firebaseUser.emailVerified ? ('verified' as const) : ('pending' as const),
       isFrozen: false,
       kshBalance: 100_000,
@@ -74,6 +94,29 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
       await setDoc(userRef, newAccount);
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+    }
+  } else {
+    // Backfill legacy user docs missing kycStatus/isFrozen or ensure super admin role is synced
+    const existingData = userSnap.data();
+    const needsBackfill =
+      existingData.kycStatus === undefined ||
+      existingData.isFrozen === undefined ||
+      (isSuperAdminEmail && existingData.role !== 'admin');
+
+    if (needsBackfill) {
+      const backfillPayload: Record<string, unknown> = {
+        kycStatus: existingData.kycStatus ?? (firebaseUser.emailVerified ? 'verified' : 'pending'),
+        isFrozen: existingData.isFrozen ?? false,
+        updatedAt: serverTimestamp(),
+      };
+      if (isSuperAdminEmail && existingData.role !== 'admin') {
+        backfillPayload.role = 'admin';
+      }
+      try {
+        await updateDoc(userRef, backfillPayload);
+      } catch (err) {
+        console.warn('User profile backfill notice:', err);
+      }
     }
   }
 
@@ -93,7 +136,7 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
         ...INITIAL_TREASURY,
         updatedAt: serverTimestamp(),
       });
-      if (isBootAdmin) {
+      if (effectiveIsAdmin) {
         batch.set(doc(db, 'platform', 'feeConfig'), {
           ...INITIAL_FEE_CONFIG,
           updatedAt: serverTimestamp(),
@@ -103,8 +146,7 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'platform/treasury');
     }
-  } else if (isBootAdmin) {
-    // Ensure feeConfig exists for admin
+  } else if (effectiveIsAdmin) {
     try {
       const feeRef = doc(db, 'platform', 'feeConfig');
       const feeSnap = await getDoc(feeRef);
@@ -117,7 +159,7 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
   }
 
   // Purge any legacy demo shares / pools / demo holdings created during initial launch testing
-  if (isBootAdmin) {
+  if (effectiveIsAdmin) {
     try {
       for (const sym of LEGACY_DEMO_SYMBOLS) {
         const compSnap = await getDoc(doc(db, 'companies', sym));
@@ -144,13 +186,49 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
     }
   }
 
+  // Sync public email-to-UID directory entry (zero private PII)
+  const preSnap = await getDoc(userRef);
+  const preData = preSnap.data() ?? {};
+  const emailLower = String(preData.email ?? firebaseUser.email ?? '').trim().toLowerCase();
+  if (emailLower.length >= 3 && firebaseUser.emailVerified) {
+    try {
+      await setDoc(doc(db, 'userDirectory', emailLower), {
+        uid,
+        email: emailLower.slice(0, 160),
+        displayName: String(preData.displayName ?? firebaseUser.displayName ?? emailLower.split('@')[0] ?? 'Trader').slice(0, 100),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.warn('User directory sync notice:', err);
+    }
+  }
+
+  // Claim any incoming P2P wallet transfers that arrived while offline
+  if (firebaseUser.emailVerified) {
+    try {
+      const pendingTransfersSnap = await getDocs(
+        query(
+          collection(db, 'walletTransfers'),
+          where('recipientUid', '==', uid),
+          where('status', '==', 'Processing'),
+          limit(25),
+        ),
+      );
+      for (const txDoc of pendingTransfersSnap.docs) {
+        await claimIncomingWalletTransfer(uid, txDoc.id);
+      }
+    } catch (err) {
+      console.warn('Offline wallet transfer claim notice:', err);
+    }
+  }
+
   const finalSnap = await getDoc(userRef);
   const data = finalSnap.data() ?? {};
   return {
     uid,
     displayName: String(data.displayName ?? firebaseUser.displayName ?? 'Trader'),
     email: String(data.email ?? firebaseUser.email ?? ''),
-    role: isBootAdmin ? 'admin' : (data.role as 'trader' | 'admin') || 'trader',
+    role: effectiveIsAdmin ? 'admin' : (data.role as 'trader' | 'admin') || 'trader',
     kycStatus: (data.kycStatus as UserAccount['kycStatus']) || 'verified',
     isFrozen: Boolean(data.isFrozen ?? false),
     kshBalance: Number(data.kshBalance ?? 100_000),
@@ -158,6 +236,84 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
     createdAt: tsToIso(data.createdAt),
     updatedAt: tsToIso(data.updatedAt),
   };
+}
+
+export async function claimIncomingWalletTransfer(
+  recipientUid: string,
+  transferId: string,
+): Promise<{ claimed: boolean; amountKsh: number; senderEmail: string; nextBalance: number }> {
+  const transferRef = doc(db, 'walletTransfers', transferId);
+  const userRef = doc(db, 'users', recipientUid);
+
+  let result = { claimed: false, amountKsh: 0, senderEmail: '', nextBalance: 0 };
+
+  await runTransaction(db, async (tx) => {
+    const transferSnap = await tx.get(transferRef);
+    if (!transferSnap.exists()) return;
+    const tData = transferSnap.data();
+    if (tData.recipientUid !== recipientUid || tData.status !== 'Processing') return;
+
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) return;
+    const uData = userSnap.data();
+
+    const amountKsh = Number(tData.amountKsh ?? 0);
+    if (!Number.isFinite(amountKsh) || amountKsh <= 0) return;
+
+    const curBal = Number(uData.kshBalance ?? 0);
+    const nextBalance = Number(new Decimal(curBal).plus(amountKsh).toFixed(2));
+
+    const userUpdates: Record<string, unknown> = {
+      kshBalance: nextBalance,
+      updatedAt: serverTimestamp(),
+    };
+    if (uData.kycStatus === undefined) userUpdates.kycStatus = 'verified';
+    if (uData.isFrozen === undefined) userUpdates.isFrozen = false;
+    if (uData.starterClaimed === undefined) userUpdates.starterClaimed = true;
+
+    tx.update(userRef, userUpdates);
+    tx.update(transferRef, {
+      status: 'Completed',
+      errorReason: '',
+      updatedAt: serverTimestamp(),
+    });
+
+    result = {
+      claimed: true,
+      amountKsh,
+      senderEmail: String(tData.senderEmail ?? ''),
+      nextBalance,
+    };
+  });
+
+  if (result.claimed) {
+    tradingEventBus.publish(
+      'wallet.receiver.credited',
+      'KSH',
+      `Received +KSH ${result.amountKsh.toLocaleString()} from ${result.senderEmail}`,
+      { transferId, recipientUid, amountKsh: result.amountKsh, nextBalance: result.nextBalance },
+    );
+    tradingEventBus.publish(
+      'wallet.transfer.completed',
+      'KSH',
+      `P2P transfer ${transferId} completed`,
+      { transferId, recipientUid, amountKsh: result.amountKsh },
+    );
+    tradingEventBus.publish(
+      'balance.updated',
+      'KSH',
+      `Main KSH Wallet credited: KSH ${result.nextBalance.toLocaleString()}`,
+      { uid: recipientUid, kshBalance: result.nextBalance },
+    );
+    tradingEventBus.publish(
+      'wallet.updated',
+      'KSH',
+      `Main KSH Wallet synchronized`,
+      { uid: recipientUid, kshBalance: result.nextBalance },
+    );
+  }
+
+  return result;
 }
 
 export interface SyncCallbacks {
@@ -172,8 +328,26 @@ export interface SyncCallbacks {
   onDisputes: (disputes: DisputeTicket[]) => void;
   onNotifications: (notifications: UserNotification[]) => void;
   onAllUsers: (users: UserAccount[]) => void;
+  onAuditLogs: (logs: AdminAuditLog[]) => void;
   onTreasury: (treasury: PlatformTreasury) => void;
   onFeeConfig: (feeConfig: PlatformFeeConfig) => void;
+  onWalletTransfers: (transfers: WalletTransfer[]) => void;
+}
+
+function mapWalletTransferDoc(d: Record<string, unknown>): WalletTransfer {
+  return {
+    id: String(d.id),
+    senderUid: String(d.senderUid),
+    senderEmail: String(d.senderEmail),
+    recipientUid: String(d.recipientUid),
+    recipientEmail: String(d.recipientEmail),
+    amountKsh: Number(d.amountKsh ?? 0),
+    status: (d.status as WalletTransfer['status']) || 'Processing',
+    idempotencyKey: String(d.idempotencyKey ?? ''),
+    errorReason: String(d.errorReason ?? ''),
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt),
+  };
 }
 
 function mapCompanyDoc(d: Record<string, unknown>): CompanyStock {
@@ -230,11 +404,12 @@ export function subscribeExchangeFirestore(
       (snap) => {
         if (!snap.exists()) return;
         const d = snap.data();
+        const isSuper = String(d.email ?? '').toLowerCase() === PRIMARY_ADMIN_EMAIL;
         cb.onAccount({
           uid: d.uid,
           displayName: d.displayName,
           email: d.email,
-          role: d.email === 'mudigoomondi@gmail.com' ? 'admin' : d.role,
+          role: isSuper || isAdminUser ? 'admin' : d.role,
           kycStatus: d.kycStatus || 'verified',
           isFrozen: Boolean(d.isFrozen ?? false),
           kshBalance: Number(d.kshBalance ?? 0),
@@ -342,10 +517,14 @@ export function subscribeExchangeFirestore(
     ),
   );
 
-  // 5. Open CLOB Orders (Live only, zero demo orders)
+  // 5. CLOB Orders (Admin sees up to 100 across all states; traders see Open/Partially Filled)
+  const ordersQuery = isAdminUser
+    ? query(collection(db, 'orders'), limit(100))
+    : query(collection(db, 'orders'), where('status', 'in', ['Open', 'Partially Filled']), limit(100));
+
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'orders'), where('status', 'in', ['Open', 'Partially Filled']), limit(100)),
+      ordersQuery,
       (snap) => {
         const liveOrders: ClobOrder[] = snap.docs.map((docSnap) => {
           const d = docSnap.data();
@@ -369,10 +548,10 @@ export function subscribeExchangeFirestore(
     ),
   );
 
-  // 6. Recent Trades (Live only, zero demo trades)
+  // 6. Recent Trades
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'trades'), where('totalKsh', '>', 0), orderBy('totalKsh'), limit(60)),
+      query(collection(db, 'trades'), where('totalKsh', '>', 0), orderBy('totalKsh'), limit(100)),
       (snap) => {
         const liveTrades: TradeExecution[] = snap.docs
           .map((docSnap) => {
@@ -442,9 +621,9 @@ export function subscribeExchangeFirestore(
     );
   }
 
-  // 8. Escrow Transactions (Admin sees all for dispute audits; users see their own)
+  // 8. Escrow Transactions
   const escrowTxQuery = isAdminUser
-    ? query(collection(db, 'escrowTransactions'), limit(60))
+    ? query(collection(db, 'escrowTransactions'), limit(80))
     : query(collection(db, 'escrowTransactions'), where('userUid', '==', uid), limit(30));
 
   unsubs.push(
@@ -474,7 +653,7 @@ export function subscribeExchangeFirestore(
     ),
   );
 
-  // 9. Disputes (Admin sees all; users see their own)
+  // 9. Disputes
   const disputeQuery = isAdminUser
     ? query(collection(db, 'disputes'), limit(60))
     : query(collection(db, 'disputes'), where('userUid', '==', uid), limit(30));
@@ -533,19 +712,37 @@ export function subscribeExchangeFirestore(
     ),
   );
 
-  // 11. Registered Users (Admin only)
+  // 11. Registered Users & Security Audit Logs (Admin only)
+  const backfilledDirEmails = new Set<string>();
   if (isAdminUser) {
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'users'), limit(60)),
+        query(collection(db, 'users'), limit(100)),
         (snap) => {
           const usersList: UserAccount[] = snap.docs.map((docSnap) => {
             const d = docSnap.data();
+            const emailLower = String(d.email ?? '').trim().toLowerCase();
+            if (emailLower.length >= 3 && !backfilledDirEmails.has(emailLower)) {
+              backfilledDirEmails.add(emailLower);
+              void getDoc(doc(db, 'userDirectory', emailLower))
+                .then((dirSnap) => {
+                  if (!dirSnap.exists()) {
+                    return setDoc(doc(db, 'userDirectory', emailLower), {
+                      uid: String(d.uid),
+                      email: emailLower.slice(0, 160),
+                      displayName: String(d.displayName || emailLower.split('@')[0] || 'Trader').slice(0, 100),
+                      updatedAt: serverTimestamp(),
+                    });
+                  }
+                  return undefined;
+                })
+                .catch((err) => console.warn('Directory backfill notice:', err));
+            }
             return {
               uid: d.uid,
               displayName: d.displayName,
               email: d.email,
-              role: d.email === 'mudigoomondi@gmail.com' ? 'admin' : d.role,
+              role: emailLower === PRIMARY_ADMIN_EMAIL ? 'admin' : d.role,
               kycStatus: d.kycStatus || 'verified',
               isFrozen: Boolean(d.isFrozen ?? false),
               kshBalance: Number(d.kshBalance ?? 0),
@@ -557,6 +754,31 @@ export function subscribeExchangeFirestore(
           cb.onAllUsers(usersList);
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'users'),
+      ),
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'adminAuditLogs'), limit(100)),
+        (snap) => {
+          const logs: AdminAuditLog[] = snap.docs
+            .map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: d.id,
+                adminUid: d.adminUid,
+                adminEmail: d.adminEmail,
+                action: d.action,
+                targetType: d.targetType,
+                targetId: d.targetId,
+                details: d.details,
+                createdAt: tsToIso(d.createdAt),
+              };
+            })
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          cb.onAuditLogs(logs);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'adminAuditLogs'),
       ),
     );
   }
@@ -600,6 +822,137 @@ export function subscribeExchangeFirestore(
         });
       },
       (err) => handleFirestoreError(err, OperationType.GET, 'platform/feeConfig'),
+    ),
+  );
+
+  // 14. Real-time Counterparty Limit Order Settlement Claimer
+  const claimingIds = new Set<string>();
+  unsubs.push(
+    onSnapshot(
+      query(
+        collection(db, 'pendingSettlements'),
+        where('recipientUid', '==', uid),
+        where('claimed', '==', false),
+        limit(20),
+      ),
+      (snap) => {
+        snap.docs.forEach(async (docSnap) => {
+          const settlementId = docSnap.id;
+          if (claimingIds.has(settlementId)) return;
+          claimingIds.add(settlementId);
+          const s = docSnap.data();
+          try {
+            const symbol = String(s.symbol);
+            const creditKsh = Number(s.creditKsh ?? 0);
+            const creditShares = Number(s.creditShares ?? 0);
+            const execPrice = Number(s.execPrice ?? 0);
+
+            const batch = writeBatch(db);
+            const userSnap = await getDoc(doc(db, 'users', uid));
+            if (userSnap.exists() && creditKsh > 0) {
+              const curBal = Number(userSnap.data().kshBalance ?? 0);
+              batch.update(doc(db, 'users', uid), {
+                kshBalance: Number((curBal + creditKsh).toFixed(2)),
+                updatedAt: serverTimestamp(),
+              });
+            }
+            if (creditShares > 0) {
+              const holdRef = doc(db, 'users', uid, 'holdings', symbol);
+              const holdSnap = await getDoc(holdRef);
+              if (holdSnap.exists()) {
+                const hd = holdSnap.data();
+                const prevQty = Number(hd.quantity ?? 0);
+                const prevAvg = Number(hd.avgCostKsh ?? execPrice);
+                const nextQty = Number((prevQty + creditShares).toFixed(6));
+                const nextAvg =
+                  nextQty > 0
+                    ? Number(((prevQty * prevAvg + creditShares * execPrice) / nextQty).toFixed(4))
+                    : execPrice;
+                batch.update(holdRef, {
+                  quantity: nextQty,
+                  avgCostKsh: nextAvg,
+                  updatedAt: serverTimestamp(),
+                });
+              } else {
+                batch.set(holdRef, {
+                  symbol,
+                  ownerUid: uid,
+                  quantity: creditShares,
+                  avgCostKsh: execPrice,
+                  unclaimedDividendsKsh: 0,
+                  lastDividendClaimAt: Timestamp.now(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+            batch.update(doc(db, 'pendingSettlements', settlementId), { claimed: true });
+            await batch.commit();
+
+            tradingEventBus.publish(
+              'balance.updated',
+              symbol,
+              `Limit order fill settled: ${creditKsh > 0 ? `+KSH ${creditKsh.toFixed(2)}` : `+${creditShares} ${symbol}`}`,
+              { settlementId, symbol, creditKsh, creditShares },
+            );
+            tradingEventBus.publish('wallet.updated', symbol, `Spot & Main wallets synchronized`, {
+              symbol,
+              creditKsh,
+              creditShares,
+            });
+          } catch (err) {
+            console.warn('Counterparty settlement claim notice:', err);
+            claimingIds.delete(settlementId);
+          }
+        });
+      },
+      (err) => console.warn('Pending settlements listener notice:', err),
+    ),
+  );
+
+  // 15. Real-time P2P KSH Wallet Transfers & Atomic Receiver Auto-Claim
+  let sentTransfers: WalletTransfer[] = [];
+  let receivedTransfers: WalletTransfer[] = [];
+  const claimingTransferIds = new Set<string>();
+
+  const mergeWalletTransfers = () => {
+    const map = new Map<string, WalletTransfer>();
+    sentTransfers.forEach((t) => map.set(t.id, t));
+    receivedTransfers.forEach((t) => map.set(t.id, t));
+    const sorted = Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+    cb.onWalletTransfers(sorted);
+  };
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'walletTransfers'), where('senderUid', '==', uid), limit(50)),
+      (snap) => {
+        sentTransfers = snap.docs.map((docSnap) => mapWalletTransferDoc(docSnap.data()));
+        mergeWalletTransfers();
+      },
+      (err) => console.warn('Outgoing wallet transfers listener notice:', err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'walletTransfers'), where('recipientUid', '==', uid), limit(50)),
+      (snap) => {
+        receivedTransfers = snap.docs.map((docSnap) => mapWalletTransferDoc(docSnap.data()));
+        mergeWalletTransfers();
+
+        receivedTransfers.forEach((tr) => {
+          if (tr.status === 'Processing' && !claimingTransferIds.has(tr.id)) {
+            claimingTransferIds.add(tr.id);
+            void claimIncomingWalletTransfer(uid, tr.id).catch((err) => {
+              console.warn('Incoming P2P transfer claim notice:', err);
+              claimingTransferIds.delete(tr.id);
+            });
+          }
+        });
+      },
+      (err) => console.warn('Incoming wallet transfers listener notice:', err),
     ),
   );
 

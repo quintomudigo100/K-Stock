@@ -27,9 +27,10 @@ import { ShareholderPage } from './pages/ShareholderPage';
 import { SpotTradePage } from './pages/SpotTradePage';
 import { SwapPage } from './pages/SwapPage';
 import { WalletsPage } from './pages/WalletsPage';
+import { tradingEventBus } from './engines/tradingEventBus';
 import { bootstrapUserAndExchange, subscribeExchangeFirestore } from './services/firestoreSync';
 import { useExchangeStore } from './store/useExchangeStore';
-import type { NavPage } from './types/exchange';
+import { PRIMARY_ADMIN_EMAIL, type NavPage } from './types/exchange';
 import { formatKsh } from './utils/formatters';
 
 const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof LayoutDashboard }> = [
@@ -69,6 +70,8 @@ function ExchangeAppShell() {
     setDisputes,
     setNotifications,
     setAllUsers,
+    setAuditLogs,
+    setWalletTransfers,
     setTreasury,
     setFeeConfig,
     companies,
@@ -81,9 +84,23 @@ function ExchangeAppShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
 
-  // Startup Firestore connectivity test + Auth readiness gate
+  // Startup Firestore connectivity test + Auth readiness gate + P2P event bus sync
   useEffect(() => {
     void testConnection();
+    const unsubBus = tradingEventBus.subscribe((ev) => {
+      const st = useExchangeStore.getState();
+      useExchangeStore.setState({ tradingFeed: tradingEventBus.getRecentEvents() });
+      if (
+        ev.topic === 'wallet.receiver.credited' &&
+        ev.payload?.recipientUid === st.account.uid
+      ) {
+        st.pushToast({
+          type: 'success',
+          title: 'KSH Received',
+          message: ev.message,
+        });
+      }
+    });
 
     let firestoreUnsub: (() => void) | null = null;
     const authUnsub = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -101,9 +118,13 @@ function ExchangeAppShell() {
         const userAccount = await bootstrapUserAndExchange(firebaseUser);
         setAuthState(true, true, userAccount);
 
+        const isAdminUser =
+          userAccount.role === 'admin' ||
+          userAccount.email.toLowerCase() === PRIMARY_ADMIN_EMAIL;
+
         firestoreUnsub = subscribeExchangeFirestore(
           firebaseUser.uid,
-          userAccount.role === 'admin',
+          isAdminUser,
           {
             onAccount: (acc) => setAuthState(true, true, acc),
             onHoldings: setHoldings,
@@ -116,6 +137,8 @@ function ExchangeAppShell() {
             onDisputes: setDisputes,
             onNotifications: setNotifications,
             onAllUsers: setAllUsers,
+            onAuditLogs: setAuditLogs,
+            onWalletTransfers: setWalletTransfers,
             onTreasury: setTreasury,
             onFeeConfig: setFeeConfig,
           },
@@ -127,6 +150,7 @@ function ExchangeAppShell() {
     });
 
     return () => {
+      unsubBus();
       authUnsub();
       if (firestoreUnsub) firestoreUnsub();
     };
@@ -142,6 +166,8 @@ function ExchangeAppShell() {
     setDisputes,
     setNotifications,
     setAllUsers,
+    setAuditLogs,
+    setWalletTransfers,
     setTreasury,
     setFeeConfig,
   ]);
@@ -293,9 +319,11 @@ function ExchangeAppShell() {
             <div className="text-[11px] text-slate-500 truncate">{account.email}</div>
             <div className="text-[11px] text-amber-400 font-mono pt-1">
               {isAuthenticated
-                ? account.role === 'admin'
-                  ? 'Admin · Cloud Sync'
-                  : 'Verified · Cloud Sync'
+                ? account.email.toLowerCase() === PRIMARY_ADMIN_EMAIL
+                  ? 'Super Admin · Cloud Sync'
+                  : account.role === 'admin'
+                    ? 'Admin · Cloud Sync'
+                    : 'Verified · Cloud Sync'
                 : 'Sign In to Trade'}
             </div>
           </div>
