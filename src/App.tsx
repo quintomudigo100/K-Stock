@@ -27,6 +27,7 @@ import { ShareholderPage } from './pages/ShareholderPage';
 import { SpotTradePage } from './pages/SpotTradePage';
 import { SwapPage } from './pages/SwapPage';
 import { WalletsPage } from './pages/WalletsPage';
+import { tradingAudioEngine } from './engines/tradingAudioEngine';
 import { tradingEventBus } from './engines/tradingEventBus';
 import { bootstrapUserAndExchange, subscribeExchangeFirestore } from './services/firestoreSync';
 import { useExchangeStore } from './store/useExchangeStore';
@@ -84,9 +85,17 @@ function ExchangeAppShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
 
-  // Startup Firestore connectivity test + Auth readiness gate + P2P event bus sync
+  // Startup Firestore connectivity test + Auth readiness gate + P2P event bus sync + Audio Engine init
   useEffect(() => {
     void testConnection();
+    tradingAudioEngine.init();
+
+    const unlockAudio = () => {
+      void tradingAudioEngine.unlockAudioContext();
+    };
+    window.addEventListener('pointerdown', unlockAudio, { once: true, passive: true });
+    window.addEventListener('keydown', unlockAudio, { once: true, passive: true });
+
     const unsubBus = tradingEventBus.subscribe((ev) => {
       const st = useExchangeStore.getState();
       useExchangeStore.setState({ tradingFeed: tradingEventBus.getRecentEvents() });
@@ -150,6 +159,8 @@ function ExchangeAppShell() {
     });
 
     return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
       unsubBus();
       authUnsub();
       if (firestoreUnsub) firestoreUnsub();

@@ -1116,10 +1116,24 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
     }
 
+    tradingEventBus.publish(
+      'trade.executed',
+      symbol,
+      `AMM ${direction === 'ksh_to_shares' ? 'BUY' : 'SELL'} ${symbol} @ KSH ${quote.spotPriceAfter.toFixed(2)}`,
+      {
+        tradeId,
+        symbol,
+        side: direction === 'ksh_to_shares' ? 'buy' : 'sell',
+        orderType: 'market',
+        filledQty: direction === 'ksh_to_shares' ? quote.outputAmount : amountIn,
+        totalKsh: Number(tradeVolumeKsh.toFixed(2)),
+      },
+    );
     tradingEventBus.publish('liquidity.updated', symbol, `DEX pool swapped (${direction})`, {
       symbol,
       newShareReserve: quote.newShareReserve,
       newKshReserve: quote.newKshReserve,
+      totalKsh: Number(tradeVolumeKsh.toFixed(2)),
     });
     tradingEventBus.publish('price.updated', symbol, `${symbol} DEX price updated to KSH ${quote.spotPriceAfter.toFixed(2)}`, {
       symbol,
@@ -1129,6 +1143,11 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       symbol,
       nextKshBal,
       nextShareQty,
+    });
+    tradingEventBus.publish('portfolio.updated', symbol, `Portfolio share balance updated (${symbol})`, {
+      symbol,
+      shareBalance: nextShareQty,
+      totalKsh: Number(tradeVolumeKsh.toFixed(2)),
     });
     set({ tradingFeed: tradingEventBus.getRecentEvents() });
 
@@ -1518,7 +1537,24 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           'trade.executed',
           symbol,
           `Executed ${side.toUpperCase()} ${filledQty} ${symbol} @ KSH ${avgExecPrice.toFixed(2)}`,
-          { tradeId: match.executedTrades[0].id, symbol, side, filledQty, avgExecPrice, spreadFee },
+          {
+            tradeId: match.executedTrades[0].id,
+            symbol,
+            side,
+            orderType,
+            filledQty,
+            avgExecPrice,
+            totalKsh: filledNotional,
+            spreadFee,
+          },
+        );
+      }
+      if (match.incomingOrder.status === 'Partially Filled') {
+        tradingEventBus.publish(
+          'order.partial_fill',
+          symbol,
+          `Partial fill ${filledQty}/${quantity} ${symbol} @ KSH ${avgExecPrice.toFixed(2)}`,
+          { orderId: match.incomingOrder.id, symbol, side, filledQty, quantity, totalKsh: filledNotional },
         );
       }
       tradingEventBus.publish(
@@ -1533,6 +1569,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         `Spot & Portfolio wallets updated immediately`,
         { uid, kshBalance: safeKshBal, symbol, shareBalance: safeNextShares },
       );
+      if (filledQty > 0) {
+        tradingEventBus.publish(
+          'portfolio.updated',
+          symbol,
+          `Portfolio updated: ${safeNextShares.toLocaleString()} ${symbol} @ KSH ${nextMarketPrice.toFixed(2)}`,
+          { symbol, shareBalance: safeNextShares, marketPrice: nextMarketPrice, totalKsh: filledNotional },
+        );
+      }
       if (match.poolMutation) {
         tradingEventBus.publish(
           'liquidity.updated',
@@ -1548,12 +1592,26 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           `${symbol} reference market price: KSH ${nextMarketPrice.toFixed(2)}`,
           { symbol, price: nextMarketPrice },
         );
+        const pctMove =
+          company.prevPrice24h > 0
+            ? Math.abs((nextMarketPrice - company.prevPrice24h) / company.prevPrice24h)
+            : 0;
+        if (pctMove >= 0.035 || filledNotional >= 50_000) {
+          tradingEventBus.publish(
+            'trading.alert',
+            symbol,
+            pctMove >= 0.035
+              ? `${symbol} breakout alert: ${(pctMove * 100).toFixed(2)}% 24h move`
+              : `Institutional block fill: KSH ${filledNotional.toLocaleString()} in ${symbol}`,
+            { symbol, price: nextMarketPrice, totalKsh: filledNotional, pctMove },
+          );
+        }
       }
       tradingEventBus.publish(
         'trade.completed',
         symbol,
         `Order ${match.incomingOrder.id} ${match.incomingOrder.status} (${actor.getSnapshot().value})`,
-        { orderId: match.incomingOrder.id, status: match.incomingOrder.status },
+        { orderId: match.incomingOrder.id, status: match.incomingOrder.status, totalKsh: filledNotional },
       );
       set({ tradingFeed: tradingEventBus.getRecentEvents() });
 
@@ -1658,6 +1716,12 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         orders: orders.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled', updatedAt: nowIso } : o)),
       });
 
+      tradingEventBus.publish(
+        'order.cancelled',
+        order.symbol,
+        `Cancelled ${orderId} (${order.side.toUpperCase()} ${order.quantity} ${order.symbol})`,
+        { orderId, symbol: order.symbol, refundKsh, refundShares },
+      );
       tradingEventBus.publish(
         'wallet.updated',
         order.symbol,
