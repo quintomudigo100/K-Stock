@@ -1,0 +1,289 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated K-STOCK user account, KYC verification state, and Main KSH Wallet balance.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["trader", "admin"] },
+        "kycStatus": { "type": "string", "enum": ["verified", "pending", "suspended"] },
+        "isFrozen": { "type": "boolean" },
+        "kshBalance": { "type": "number" },
+        "starterClaimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "kycStatus", "isFrozen", "kshBalance", "starterClaimed", "createdAt", "updatedAt"]
+    },
+    "ShareHolding": {
+      "title": "ShareHolding",
+      "description": "User shareholding wallet position for an approved company ticker.",
+      "type": "object",
+      "properties": {
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quantity": { "type": "number" },
+        "avgCostKsh": { "type": "number" },
+        "unclaimedDividendsKsh": { "type": "number" },
+        "lastDividendClaimAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["symbol", "ownerUid", "quantity", "avgCostKsh", "unclaimedDividendsKsh", "lastDividendClaimAt", "updatedAt"]
+    },
+    "CompanyStock": {
+      "title": "CompanyStock",
+      "description": "User-submitted Kenyan company share with admin approval workflow.",
+      "type": "object",
+      "properties": {
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "registrationNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "sector": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "logoUrl": { "type": "string", "minLength": 1, "maxLength": 120000 },
+        "creatorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "declined", "suspended"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "resubmissionCount": { "type": "number" },
+        "totalSupply": { "type": "number" },
+        "circulatingSupply": { "type": "number" },
+        "currentPrice": { "type": "number" },
+        "prevPrice24h": { "type": "number" },
+        "volume24h": { "type": "number" },
+        "dividendPoolKsh": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "symbol", "name", "registrationNumber", "sector", "description", "logoUrl",
+        "creatorUid", "approvalStatus", "rejectionReason", "reviewedBy", "resubmissionCount",
+        "totalSupply", "circulatingSupply", "currentPrice", "prevPrice24h",
+        "volume24h", "dividendPoolKsh", "createdAt", "updatedAt"
+      ]
+    },
+    "LiquidityPool": {
+      "title": "LiquidityPool",
+      "description": "Constant-product X * Y = K permanently locked liquidity pool.",
+      "type": "object",
+      "properties": {
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "creatorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shareReserve": { "type": "number" },
+        "kshReserve": { "type": "number" },
+        "kInvariant": { "type": "number" },
+        "totalLiquidityAddedKsh": { "type": "number" },
+        "feesEarnedTreasuryKsh": { "type": "number" },
+        "feesEarnedShareholdersKsh": { "type": "number" },
+        "swapCount": { "type": "number" },
+        "locked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "symbol", "creatorUid", "shareReserve", "kshReserve", "kInvariant",
+        "totalLiquidityAddedKsh", "feesEarnedTreasuryKsh", "feesEarnedShareholdersKsh",
+        "swapCount", "locked", "createdAt", "updatedAt"
+      ]
+    },
+    "ClobOrder": {
+      "title": "ClobOrder",
+      "description": "Central Limit Order Book order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "side": { "type": "string", "enum": ["buy", "sell"] },
+        "orderType": { "type": "string", "enum": ["limit", "market"] },
+        "price": { "type": "number" },
+        "quantity": { "type": "number" },
+        "filledQuantity": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["Created", "Validated", "Accepted", "Open", "Matching", "Partially Filled", "Filled", "Settled", "Cancelled"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "symbol", "userUid", "side", "orderType", "price", "quantity", "filledQuantity", "status", "createdAt", "updatedAt"]
+    },
+    "TradeExecution": {
+      "title": "TradeExecution",
+      "description": "Executed CLOB or AMM trade record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "buyerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "executionType": { "type": "string", "enum": ["CLOB", "AMM"] },
+        "side": { "type": "string", "enum": ["buy", "sell"] },
+        "price": { "type": "number" },
+        "quantity": { "type": "number" },
+        "totalKsh": { "type": "number" },
+        "feeKsh": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "symbol", "buyerUid", "sellerUid", "executionType", "side", "price", "quantity", "totalKsh", "feeKsh", "createdAt"]
+    },
+    "EscrowProvider": {
+      "title": "EscrowProvider",
+      "description": "FloatLink funding provider requiring admin approval before offering services.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "registrationNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "collateralKsh": { "type": "number" },
+        "floatLinkToKshRate": { "type": "number" },
+        "kshToFloatLinkRate": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "paused"] },
+        "rejectionReason": { "type": "string", "maxLength": 400 },
+        "totalSettledKsh": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessName", "registrationNumber", "collateralKsh", "floatLinkToKshRate", "kshToFloatLinkRate", "status", "rejectionReason", "totalSettledKsh", "createdAt", "updatedAt"]
+    },
+    "EscrowTransaction": {
+      "title": "EscrowTransaction",
+      "description": "FloatLink cash-in or cash-out escrow settlement transaction.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "providerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "direction": { "type": "string", "enum": ["cash_in", "cash_out"] },
+        "floatLinkAmount": { "type": "number" },
+        "kshAmount": { "type": "number" },
+        "rateApplied": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "locked", "completed", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userUid", "providerUid", "direction", "floatLinkAmount", "kshAmount", "rateApplied", "status", "createdAt", "updatedAt"]
+    },
+    "DisputeTicket": {
+      "title": "DisputeTicket",
+      "description": "User complaint or trading/escrow dispute managed by administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["trading", "escrow", "listing", "account"] },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 800 },
+        "status": { "type": "string", "enum": ["open", "investigating", "resolved", "dismissed"] },
+        "adminNotes": { "type": "string", "maxLength": 500 },
+        "resolution": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userUid", "userEmail", "category", "referenceId", "subject", "description", "status", "adminNotes", "resolution", "createdAt", "updatedAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Admin approval, rejection, or dispute resolution notification for users.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["share_approved", "share_declined", "provider_approved", "provider_rejected", "dispute_update", "system"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 600 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userUid", "type", "title", "message", "read", "createdAt"]
+    },
+    "PlatformTreasury": {
+      "title": "PlatformTreasury",
+      "description": "K-STOCK KSH 10T Supply Cap, Treasury Revenue, and Fee Governance.",
+      "type": "object",
+      "properties": {
+        "maxCapKsh": { "type": "number" },
+        "availableCapKsh": { "type": "number" },
+        "circulatingSupplyKsh": { "type": "number" },
+        "burnedRevenueKsh": { "type": "number" },
+        "treasuryBalanceKsh": { "type": "number" },
+        "creationFeesKsh": { "type": "number" },
+        "swapFeesKsh": { "type": "number" },
+        "tradingSpreadsKsh": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "maxCapKsh", "availableCapKsh", "circulatingSupplyKsh", "burnedRevenueKsh",
+        "treasuryBalanceKsh", "creationFeesKsh", "swapFeesKsh", "tradingSpreadsKsh", "updatedAt"
+      ]
+    },
+    "PlatformFeeConfig": {
+      "title": "PlatformFeeConfig",
+      "description": "Admin-managed listing, swap, and trading spread fee parameters.",
+      "type": "object",
+      "properties": {
+        "listingFeeKsh": { "type": "number" },
+        "swapFeeRate": { "type": "number" },
+        "clobSpreadRate": { "type": "number" },
+        "escrowApplicationFeeKsh": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["listingFeeKsh", "swapFeeRate", "clobSpreadRate", "escrowApplicationFeeKsh", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private user account, KYC status, and KSH wallet balance isolated by userId."
+    },
+    "/users/{userId}/holdings/{symbol}": {
+      "schema": { "$ref": "#/entities/ShareHolding" },
+      "description": "User shareholding position and claimable dividends per stock symbol."
+    },
+    "/companies/{symbol}": {
+      "schema": { "$ref": "#/entities/CompanyStock" },
+      "description": "User-submitted Kenyan company shares with pending/approved/declined status."
+    },
+    "/pools/{symbol}": {
+      "schema": { "$ref": "#/entities/LiquidityPool" },
+      "description": "Locked X * Y = K AMM liquidity pools indexed by approved stock symbol."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/ClobOrder" },
+      "description": "Central Limit Order Book orders."
+    },
+    "/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeExecution" },
+      "description": "Executed CLOB and AMM trade records."
+    },
+    "/escrowProviders/{providerUid}": {
+      "schema": { "$ref": "#/entities/EscrowProvider" },
+      "description": "FloatLink funding provider applications and approved providers."
+    },
+    "/escrowTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/EscrowTransaction" },
+      "description": "FloatLink cash-in and cash-out escrow transactions."
+    },
+    "/disputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/DisputeTicket" },
+      "description": "User disputes and complaints reviewed by admins."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "Per-user notifications for share/provider approvals, rejections, and dispute updates."
+    },
+    "/platform/treasury": {
+      "schema": { "$ref": "#/entities/PlatformTreasury" },
+      "description": "Global KSH 10T cap fund and treasury revenue ledger."
+    },
+    "/platform/feeConfig": {
+      "schema": { "$ref": "#/entities/PlatformFeeConfig" },
+      "description": "Admin-managed platform fee configuration."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "K-STOCK",
+  "description": "Kenyan stock trading platform featuring company share creation, permanently locked AMM liquidity pools, CLOB spot terminal, FloatLink escrow settlement, and shareholder dividends.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

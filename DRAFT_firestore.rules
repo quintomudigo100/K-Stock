@@ -1,0 +1,422 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connectivity check document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSymbol(sym) {
+      return sym is string && sym.size() >= 2 && sym.size() <= 10 && sym.matches('^[A-Z0-9]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'mudigoomondi@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Helpers (Eight Pillars - Pillar 2)
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'kshBalance', 'starterClaimed', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'kshBalance', 'starterClaimed', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.role in ['trader', 'admin'] &&
+        data.kshBalance is number && data.kshBalance >= 0 &&
+        data.starterClaimed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidShareHolding(data, userId, sym) {
+      return data.keys().hasAll(['symbol', 'ownerUid', 'quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt']) &&
+        data.keys().hasOnly(['symbol', 'ownerUid', 'quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt']) &&
+        isValidSymbol(data.symbol) && data.symbol == sym &&
+        isValidId(data.ownerUid) && data.ownerUid == userId &&
+        data.quantity is number && data.quantity >= 0 &&
+        data.avgCostKsh is number && data.avgCostKsh >= 0 &&
+        data.unclaimedDividendsKsh is number && data.unclaimedDividendsKsh >= 0 &&
+        data.lastDividendClaimAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCompany(data, sym) {
+      return data.keys().hasAll([
+          'symbol', 'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
+          'creatorUid', 'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
+          'volume24h', 'dividendPoolKsh', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'symbol', 'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
+          'creatorUid', 'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
+          'volume24h', 'dividendPoolKsh', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidSymbol(data.symbol) && data.symbol == sym &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.registrationNumber is string && data.registrationNumber.size() >= 4 && data.registrationNumber.size() <= 40 &&
+        data.sector is string && data.sector.size() >= 2 && data.sector.size() <= 40 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 600 &&
+        data.logoUrl is string && data.logoUrl.size() >= 1 && data.logoUrl.size() <= 120000 &&
+        isValidId(data.creatorUid) &&
+        data.totalSupply is number && data.totalSupply > 0 &&
+        data.circulatingSupply is number && data.circulatingSupply >= 0 && data.circulatingSupply <= data.totalSupply &&
+        data.currentPrice is number && data.currentPrice > 0 &&
+        data.prevPrice24h is number && data.prevPrice24h > 0 &&
+        data.volume24h is number && data.volume24h >= 0 &&
+        data.dividendPoolKsh is number && data.dividendPoolKsh >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiquidityPool(data, sym) {
+      return data.keys().hasAll([
+          'symbol', 'creatorUid', 'shareReserve', 'kshReserve', 'kInvariant',
+          'totalLiquidityAddedKsh', 'feesEarnedTreasuryKsh', 'feesEarnedShareholdersKsh',
+          'swapCount', 'locked', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'symbol', 'creatorUid', 'shareReserve', 'kshReserve', 'kInvariant',
+          'totalLiquidityAddedKsh', 'feesEarnedTreasuryKsh', 'feesEarnedShareholdersKsh',
+          'swapCount', 'locked', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidSymbol(data.symbol) && data.symbol == sym &&
+        isValidId(data.creatorUid) &&
+        data.shareReserve is number && data.shareReserve > 0 &&
+        data.kshReserve is number && data.kshReserve > 0 &&
+        data.kInvariant is number && data.kInvariant > 0 &&
+        data.totalLiquidityAddedKsh is number && data.totalLiquidityAddedKsh >= 0 &&
+        data.feesEarnedTreasuryKsh is number && data.feesEarnedTreasuryKsh >= 0 &&
+        data.feesEarnedShareholdersKsh is number && data.feesEarnedShareholdersKsh >= 0 &&
+        data.swapCount is number && data.swapCount >= 0 &&
+        data.locked == true &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data, orderId) {
+      return data.keys().hasAll(['id', 'symbol', 'userUid', 'side', 'orderType', 'price', 'quantity', 'filledQuantity', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'symbol', 'userUid', 'side', 'orderType', 'price', 'quantity', 'filledQuantity', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == orderId &&
+        isValidSymbol(data.symbol) &&
+        isValidId(data.userUid) &&
+        data.side in ['buy', 'sell'] &&
+        data.orderType in ['limit', 'market'] &&
+        data.price is number && data.price > 0 &&
+        data.quantity is number && data.quantity > 0 &&
+        data.filledQuantity is number && data.filledQuantity >= 0 && data.filledQuantity <= data.quantity &&
+        data.status in ['Created', 'Validated', 'Accepted', 'Open', 'Matching', 'Partially Filled', 'Filled', 'Settled', 'Cancelled'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrade(data, tradeId) {
+      return data.keys().hasAll(['id', 'symbol', 'buyerUid', 'sellerUid', 'executionType', 'side', 'price', 'quantity', 'totalKsh', 'feeKsh', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'symbol', 'buyerUid', 'sellerUid', 'executionType', 'side', 'price', 'quantity', 'totalKsh', 'feeKsh', 'createdAt']) &&
+        isValidId(data.id) && data.id == tradeId &&
+        isValidSymbol(data.symbol) &&
+        data.buyerUid is string && data.buyerUid.size() >= 1 && data.buyerUid.size() <= 128 &&
+        data.sellerUid is string && data.sellerUid.size() >= 1 && data.sellerUid.size() <= 128 &&
+        data.executionType in ['CLOB', 'AMM'] &&
+        data.side in ['buy', 'sell'] &&
+        data.price is number && data.price > 0 &&
+        data.quantity is number && data.quantity > 0 &&
+        data.totalKsh is number && data.totalKsh > 0 &&
+        data.feeKsh is number && data.feeKsh >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidEscrowProvider(data, providerUid) {
+      return data.keys().hasAll(['uid', 'businessName', 'collateralKsh', 'floatLinkToKshRate', 'kshToFloatLinkRate', 'status', 'totalSettledKsh', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'businessName', 'collateralKsh', 'floatLinkToKshRate', 'kshToFloatLinkRate', 'status', 'totalSettledKsh', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) && data.uid == providerUid &&
+        data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 80 &&
+        data.collateralKsh is number && data.collateralKsh >= 5000 &&
+        data.floatLinkToKshRate is number && data.floatLinkToKshRate > 0 &&
+        data.kshToFloatLinkRate is number && data.kshToFloatLinkRate > 0 &&
+        data.status in ['active', 'paused'] &&
+        data.totalSettledKsh is number && data.totalSettledKsh >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEscrowTx(data, txId) {
+      return data.keys().hasAll(['id', 'userUid', 'providerUid', 'direction', 'floatLinkAmount', 'kshAmount', 'rateApplied', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userUid', 'providerUid', 'direction', 'floatLinkAmount', 'kshAmount', 'rateApplied', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) && data.id == txId &&
+        isValidId(data.userUid) &&
+        isValidId(data.providerUid) &&
+        data.direction in ['cash_in', 'cash_out'] &&
+        data.floatLinkAmount is number && data.floatLinkAmount > 0 &&
+        data.kshAmount is number && data.kshAmount > 0 &&
+        data.rateApplied is number && data.rateApplied > 0 &&
+        data.status in ['pending', 'locked', 'completed', 'cancelled'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTreasury(data) {
+      return data.keys().hasAll([
+          'maxCapKsh', 'availableCapKsh', 'circulatingSupplyKsh', 'burnedRevenueKsh',
+          'treasuryBalanceKsh', 'creationFeesKsh', 'swapFeesKsh', 'tradingSpreadsKsh', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'maxCapKsh', 'availableCapKsh', 'circulatingSupplyKsh', 'burnedRevenueKsh',
+          'treasuryBalanceKsh', 'creationFeesKsh', 'swapFeesKsh', 'tradingSpreadsKsh', 'updatedAt'
+        ]) &&
+        data.maxCapKsh == 10000000000000 &&
+        data.availableCapKsh is number && data.availableCapKsh >= 0 && data.availableCapKsh <= 10000000000000 &&
+        data.circulatingSupplyKsh is number && data.circulatingSupplyKsh >= 0 &&
+        data.burnedRevenueKsh is number && data.burnedRevenueKsh >= 0 &&
+        data.treasuryBalanceKsh is number && data.treasuryBalanceKsh >= 0 &&
+        data.creationFeesKsh is number && data.creationFeesKsh >= 0 &&
+        data.swapFeesKsh is number && data.swapFeesKsh >= 0 &&
+        data.tradingSpreadsKsh is number && data.tradingSpreadsKsh >= 0 &&
+        data.updatedAt is timestamp;
+    }
+
+    // Admins collection
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Users & Main KSH Wallet (PII Isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().role == 'trader' &&
+        incoming().kshBalance <= 100000 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'kshBalance', 'starterClaimed', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      // Subcollection: Shareholding Wallet
+      match /holdings/{symbol} {
+        allow get: if isValidId(userId) && isValidSymbol(symbol) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerUid == userId;
+        allow create: if isVerified() && isValidId(userId) && isValidSymbol(symbol) &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          exists(/databases/$(database)/documents/companies/$(symbol)) &&
+          isValidShareHolding(incoming(), userId, symbol) &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(userId) && isValidSymbol(symbol) &&
+          isValidShareHolding(incoming(), userId, symbol) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().symbol == existing().symbol &&
+          incoming().updatedAt == request.time && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    // Listed Companies / Stocks
+    match /companies/{symbol} {
+      allow get: if isSignedIn() && isValidSymbol(symbol);
+      allow list: if isSignedIn() && resource.data.totalSupply > 0;
+      allow create: if isVerified() && isValidSymbol(symbol) &&
+        isValidCompany(incoming(), symbol) &&
+        incoming().creatorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidSymbol(symbol) &&
+        isValidCompany(incoming(), symbol) &&
+        incoming().creatorUid == existing().creatorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['currentPrice', 'volume24h', 'circulatingSupply', 'dividendPoolKsh', 'updatedAt'])
+        );
+      allow delete: if isAdmin() && isValidSymbol(symbol);
+    }
+
+    // AMM Liquidity Pools (Permanently Locked X * Y = K)
+    match /pools/{symbol} {
+      allow get: if isSignedIn() && isValidSymbol(symbol);
+      allow list: if isSignedIn() && resource.data.locked == true;
+      allow create: if isVerified() && isValidSymbol(symbol) &&
+        exists(/databases/$(database)/documents/companies/$(symbol)) &&
+        isValidLiquidityPool(incoming(), symbol) &&
+        incoming().creatorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidSymbol(symbol) &&
+        isValidLiquidityPool(incoming(), symbol) &&
+        incoming().creatorUid == existing().creatorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().kInvariant >= existing().kInvariant && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'shareReserve', 'kshReserve', 'kInvariant', 'totalLiquidityAddedKsh',
+            'feesEarnedTreasuryKsh', 'feesEarnedShareholdersKsh', 'swapCount', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+    }
+
+    // CLOB Orders
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId);
+      allow list: if isSignedIn() && (resource.data.userUid == request.auth.uid || resource.data.status in ['Open', 'Partially Filled'] || isAdmin());
+      allow create: if isVerified() && isValidId(orderId) &&
+        isValidOrder(incoming(), orderId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().symbol)) &&
+        incoming().userUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(orderId) &&
+        isValidOrder(incoming(), orderId) &&
+        incoming().userUid == existing().userUid &&
+        incoming().symbol == existing().symbol &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            !(existing().status in ['Settled', 'Cancelled']) && (
+              (isOwner(existing().userUid) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'filledQuantity', 'updatedAt'])) ||
+              (incoming().diff(existing()).affectedKeys().hasOnly(['filledQuantity', 'status', 'updatedAt']) && incoming().filledQuantity >= existing().filledQuantity)
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Executed Trades
+    match /trades/{tradeId} {
+      allow get: if isSignedIn() && isValidId(tradeId);
+      allow list: if isSignedIn() && resource.data.totalKsh > 0;
+      allow create: if isVerified() && isValidId(tradeId) &&
+        isValidTrade(incoming(), tradeId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().symbol)) &&
+        (incoming().buyerUid == request.auth.uid || incoming().sellerUid == request.auth.uid) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // FloatLink Escrow Providers
+    match /escrowProviders/{providerUid} {
+      allow get: if isSignedIn() && isValidId(providerUid);
+      allow list: if isSignedIn() && resource.data.collateralKsh >= 5000;
+      allow create: if isVerified() && isValidId(providerUid) &&
+        isOwner(providerUid) &&
+        isValidEscrowProvider(incoming(), providerUid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(providerUid) &&
+        isValidEscrowProvider(incoming(), providerUid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(providerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'collateralKsh', 'floatLinkToKshRate', 'kshToFloatLinkRate', 'status', 'totalSettledKsh', 'updatedAt'])
+          ) || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalSettledKsh', 'updatedAt']) &&
+            incoming().totalSettledKsh >= existing().totalSettledKsh
+          )
+        );
+      allow delete: if false;
+    }
+
+    // FloatLink Escrow Transactions
+    match /escrowTransactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (
+        existing().userUid == request.auth.uid ||
+        existing().providerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid ||
+        resource.data.providerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() && isValidId(txId) &&
+        isValidEscrowTx(incoming(), txId) &&
+        exists(/databases/$(database)/documents/escrowProviders/$(incoming().providerUid)) &&
+        incoming().userUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(txId) &&
+        isValidEscrowTx(incoming(), txId) &&
+        incoming().userUid == existing().userUid &&
+        incoming().providerUid == existing().providerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            !(existing().status in ['completed', 'cancelled']) &&
+            (existing().userUid == request.auth.uid || existing().providerUid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Platform Treasury & KSH 10T Supply Cap
+    match /platform/treasury {
+      allow get: if isSignedIn();
+      allow create: if isVerified() && isValidTreasury(incoming()) && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidTreasury(incoming()) && incoming().updatedAt == request.time && (
+        isAdmin() || (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'availableCapKsh', 'circulatingSupplyKsh', 'treasuryBalanceKsh',
+            'creationFeesKsh', 'swapFeesKsh', 'tradingSpreadsKsh', 'updatedAt'
+          ]) &&
+          incoming().treasuryBalanceKsh >= existing().treasuryBalanceKsh
+        )
+      );
+      allow delete: if false;
+    }
+  }
+}

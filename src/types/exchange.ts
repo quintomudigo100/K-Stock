@@ -1,0 +1,247 @@
+export type OrderSide = 'buy' | 'sell';
+export type OrderType = 'limit' | 'market';
+
+export type OrderLifecycleStatus =
+  | 'Created'
+  | 'Validated'
+  | 'Accepted'
+  | 'Open'
+  | 'Matching'
+  | 'Partially Filled'
+  | 'Filled'
+  | 'Settled'
+  | 'Cancelled';
+
+export type MarketStateStatus =
+  | 'Loading'
+  | 'Processing'
+  | 'Ranking'
+  | 'Live'
+  | 'Error Recovery';
+
+export type ShareApprovalStatus = 'pending' | 'approved' | 'declined' | 'suspended';
+export type EscrowProviderStatus = 'pending' | 'approved' | 'rejected' | 'paused';
+export type KycStatus = 'verified' | 'pending' | 'suspended';
+export type DisputeStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
+
+export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1D';
+
+export type NavPage =
+  | 'dashboard'
+  | 'markets'
+  | 'trade'
+  | 'swap'
+  | 'liquidity'
+  | 'create'
+  | 'wallets'
+  | 'escrow'
+  | 'shareholder'
+  | 'admin';
+
+export interface UserAccount {
+  uid: string;
+  displayName: string;
+  email: string;
+  role: 'trader' | 'admin';
+  kycStatus: KycStatus;
+  isFrozen: boolean;
+  kshBalance: number;
+  starterClaimed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ShareHolding {
+  symbol: string;
+  ownerUid: string;
+  quantity: number;
+  avgCostKsh: number;
+  unclaimedDividendsKsh: number;
+  lastDividendClaimAt: string;
+  updatedAt: string;
+}
+
+export interface CompanyStock {
+  symbol: string;
+  name: string;
+  registrationNumber: string;
+  sector: string;
+  description: string;
+  logoUrl: string;
+  creatorUid: string;
+  approvalStatus: ShareApprovalStatus;
+  rejectionReason: string;
+  reviewedBy: string;
+  resubmissionCount: number;
+  totalSupply: number;
+  circulatingSupply: number;
+  currentPrice: number;
+  prevPrice24h: number;
+  volume24h: number;
+  dividendPoolKsh: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LiquidityPool {
+  symbol: string;
+  creatorUid: string;
+  shareReserve: number;
+  kshReserve: number;
+  kInvariant: number;
+  totalLiquidityAddedKsh: number;
+  feesEarnedTreasuryKsh: number;
+  feesEarnedShareholdersKsh: number;
+  swapCount: number;
+  locked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClobOrder {
+  id: string;
+  symbol: string;
+  userUid: string;
+  side: OrderSide;
+  orderType: OrderType;
+  price: number;
+  quantity: number;
+  filledQuantity: number;
+  status: OrderLifecycleStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TradeExecution {
+  id: string;
+  symbol: string;
+  buyerUid: string;
+  sellerUid: string;
+  executionType: 'CLOB' | 'AMM';
+  side: OrderSide;
+  price: number;
+  quantity: number;
+  totalKsh: number;
+  feeKsh: number;
+  createdAt: string;
+}
+
+export interface EscrowProvider {
+  uid: string;
+  businessName: string;
+  registrationNumber: string;
+  collateralKsh: number;
+  floatLinkToKshRate: number;
+  kshToFloatLinkRate: number;
+  status: EscrowProviderStatus;
+  rejectionReason: string;
+  totalSettledKsh: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EscrowTransaction {
+  id: string;
+  userUid: string;
+  providerUid: string;
+  direction: 'cash_in' | 'cash_out';
+  floatLinkAmount: number;
+  kshAmount: number;
+  rateApplied: number;
+  status: 'pending' | 'locked' | 'completed' | 'cancelled';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DisputeTicket {
+  id: string;
+  userUid: string;
+  userEmail: string;
+  category: 'trading' | 'escrow' | 'listing' | 'account';
+  referenceId: string;
+  subject: string;
+  description: string;
+  status: DisputeStatus;
+  adminNotes: string;
+  resolution: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserNotification {
+  id: string;
+  userUid: string;
+  type:
+    | 'share_approved'
+    | 'share_declined'
+    | 'provider_approved'
+    | 'provider_rejected'
+    | 'dispute_update'
+    | 'system';
+  title: string;
+  message: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface PlatformTreasury {
+  maxCapKsh: number;
+  availableCapKsh: number;
+  circulatingSupplyKsh: number;
+  burnedRevenueKsh: number;
+  treasuryBalanceKsh: number;
+  creationFeesKsh: number;
+  swapFeesKsh: number;
+  tradingSpreadsKsh: number;
+  updatedAt: string;
+}
+
+export interface PlatformFeeConfig {
+  listingFeeKsh: number;
+  swapFeeRate: number;
+  clobSpreadRate: number;
+  escrowApplicationFeeKsh: number;
+  updatedAt: string;
+}
+
+export interface OhlcvCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface TechnicalAnalysisSummary {
+  regime: 'Bullish Trend' | 'Bearish Trend' | 'Sideways Consolidation' | 'Upside Breakout' | 'Reversal Watch';
+  confidence: number;
+  predictedNextPrice: number;
+  rsi14: number;
+  macdHistogram: number;
+  sma20: number;
+  ema12: number;
+  vwap: number;
+  atr14: number;
+  supportLevel: number;
+  resistanceLevel: number;
+}
+
+export const BLUEPRINT_CONSTRAINTS = {
+  MAX_CAP_KSH: 10_000_000_000_000,
+  STOCK_CREATION_FEE_KSH: 1_000,
+  ESCROW_APP_FEE_KSH: 5_000,
+  ESCROW_MIN_COLLATERAL_KSH: 5_000,
+  SWAP_FEE_RATE: 0.001, // 0.1%
+  SWAP_TREASURY_SHARE: 0.7, // 70%
+  SWAP_SHAREHOLDER_SHARE: 0.3, // 30%
+  CLOB_SPREAD_FEE_RATE: 0.0005, // 0.05%
+  DIVIDEND_UNLOCK_MS: 24 * 60 * 60 * 1000, // 24 hours
+  SYMBOL_PATTERN: /^[A-Z0-9]{2,10}$/,
+  ID_PATTERN: /^[a-zA-Z0-9_-]{1,128}$/,
+  COMPANY_NAME_MAX: 80,
+  REG_NUMBER_MAX: 40,
+  SECTOR_MAX: 40,
+  DESCRIPTION_MAX: 600,
+  BUSINESS_NAME_MAX: 80,
+} as const;
