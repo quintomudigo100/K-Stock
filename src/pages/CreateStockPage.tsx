@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Clock, Upload } from 'lucide-react';
+import Decimal from 'decimal.js';
+import { AlertTriangle, CheckCircle2, Clock, Upload, Wallet } from 'lucide-react';
 import { useExchangeStore } from '../store/useExchangeStore';
 import { BLUEPRINT_CONSTRAINTS } from '../types/exchange';
 import { formatKsh } from '../utils/formatters';
@@ -31,7 +32,8 @@ export function CreateStockPage() {
   const [symbol, setSymbol] = useState('');
   const [sector, setSector] = useState('Technology & Fintech');
   const [description, setDescription] = useState('');
-  const [initialSupply, setInitialSupply] = useState('1000000');
+  const [totalSupply, setTotalSupply] = useState('1000000');
+  const [initialSupply, setInitialSupply] = useState('1000');
   const [initialPrice, setInitialPrice] = useState('25.00');
   const [logoPreview, setLogoPreview] = useState('/src/assets/images/logo_nairobi_fintech_1797497965012.jpg');
   const [isDragging, setIsDragging] = useState(false);
@@ -44,11 +46,85 @@ export function CreateStockPage() {
       setSymbol(editingShare.symbol);
       setSector(editingShare.sector);
       setDescription(editingShare.description);
-      setInitialSupply(String(editingShare.totalSupply));
-      setInitialPrice(String(editingShare.currentPrice));
+      setTotalSupply(String(editingShare.totalSupply));
+      setInitialSupply(String(editingShare.initialSupply || editingShare.circulatingSupply || editingShare.totalSupply));
+      setInitialPrice(String(editingShare.initialPrice || editingShare.currentPrice));
       setLogoPreview(editingShare.logoUrl);
     }
   }, [editingShare]);
+
+  const economics = useMemo(() => {
+    const rawTotal = Number(totalSupply);
+    const rawInitial = Number(initialSupply);
+    const rawPrice = Number(initialPrice);
+
+    const parsedTotal = Number.isFinite(rawTotal) ? Math.floor(rawTotal) : 0;
+    const parsedInitial = Number.isFinite(rawInitial) ? Math.floor(rawInitial) : 0;
+    const parsedPrice = Number.isFinite(rawPrice) ? rawPrice : 0;
+
+    const requiredLiquidity =
+      parsedInitial > 0 && parsedPrice > 0
+        ? new Decimal(parsedInitial).mul(parsedPrice).toDecimalPlaces(2).toNumber()
+        : 0;
+
+    const creatorReserve = Math.max(0, parsedTotal - parsedInitial);
+    const listingFee = isResubmit ? 0 : Number(feeConfig.listingFeeKsh ?? 0);
+    const prevLockedLiquidity = isResubmit ? Number(editingShare?.ammLiquidityAmount ?? 0) : 0;
+    const additionalLiquidityNeeded = isResubmit
+      ? new Decimal(requiredLiquidity).minus(prevLockedLiquidity).toDecimalPlaces(2).toNumber()
+      : requiredLiquidity;
+    const netWalletDebit = new Decimal(Math.max(0, additionalLiquidityNeeded))
+      .plus(listingFee)
+      .toDecimalPlaces(2)
+      .toNumber();
+
+    const supplyExceeded = parsedTotal > 0 && parsedInitial > parsedTotal;
+    const invalidInputs = parsedTotal <= 0 || parsedInitial <= 0 || parsedPrice <= 0;
+    const insufficientAmmFunds =
+      !invalidInputs &&
+      (isResubmit
+        ? additionalLiquidityNeeded > 0 && account.kshBalance < additionalLiquidityNeeded
+        : account.kshBalance < requiredLiquidity);
+    const insufficientTotalWithFee =
+      !invalidInputs && !insufficientAmmFunds && account.kshBalance < netWalletDebit;
+
+    let validationError: string | null = null;
+    if (invalidInputs) {
+      validationError =
+        'Total supply, initial supply, and initial AMM price must all be greater than zero.';
+    } else if (supplyExceeded) {
+      validationError = 'Initial supply cannot exceed total supply.';
+    } else if (insufficientAmmFunds) {
+      validationError = isResubmit
+        ? 'Insufficient funds to create this initial supply on the AMM.'
+        : 'Insufficient funds. You do not have enough balance to create this initial supply at the selected AMM price.';
+    } else if (insufficientTotalWithFee) {
+      validationError = `Insufficient funds. Required AMM liquidity plus the ${formatKsh(listingFee)} listing fee totals ${formatKsh(netWalletDebit)}.`;
+    }
+
+    const ammSharePct =
+      parsedTotal > 0 ? Math.min(100, Math.max(0, (parsedInitial / parsedTotal) * 100)) : 0;
+    const reserveSharePct = Math.max(0, 100 - ammSharePct);
+
+    return {
+      parsedTotal,
+      parsedInitial,
+      parsedPrice,
+      requiredLiquidity,
+      creatorReserve,
+      listingFee,
+      prevLockedLiquidity,
+      additionalLiquidityNeeded,
+      netWalletDebit,
+      supplyExceeded,
+      invalidInputs,
+      insufficientAmmFunds,
+      validationError,
+      ammSharePct,
+      reserveSharePct,
+      canSubmit: !validationError,
+    };
+  }, [totalSupply, initialSupply, initialPrice, account.kshBalance, feeConfig.listingFeeKsh, isResubmit, editingShare]);
 
   const handleFile = (file: File) => {
     if (!file.type.startsWith('image/')) return;
@@ -73,7 +149,7 @@ export function CreateStockPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || !economics.canSubmit) return;
     setSubmitting(true);
     try {
       const payload = {
@@ -82,8 +158,9 @@ export function CreateStockPage() {
         sector,
         description: description || `${name} corporate equity submitted for K-STOCK verification.`,
         logoUrl: logoPreview,
-        initialSupply: Math.max(1000, Number(initialSupply) || 1000000),
-        initialPrice: Math.max(0.5, Number(initialPrice) || 25),
+        totalSupply: economics.parsedTotal,
+        initialSupply: economics.parsedInitial,
+        initialPrice: economics.parsedPrice,
       };
 
       if (isResubmit && editingShare) {
@@ -99,8 +176,17 @@ export function CreateStockPage() {
     }
   };
 
+  const applyAffordableMaxInitial = () => {
+    const price = economics.parsedPrice;
+    if (price <= 0) return;
+    const usableCash = Math.max(0, account.kshBalance - economics.listingFee + (isResubmit ? economics.prevLockedLiquidity : 0));
+    const maxByFunds = Math.floor(usableCash / price);
+    const capped = economics.parsedTotal > 0 ? Math.min(economics.parsedTotal, maxByFunds) : maxByFunds;
+    setInitialSupply(String(Math.max(1, capped)));
+  };
+
   return (
-    <div className="max-w-3xl mx-auto space-y-5">
+    <div className="max-w-4xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-white">
@@ -108,8 +194,8 @@ export function CreateStockPage() {
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
             {isResubmit
-              ? 'Update your company registration or prospectus details and resubmit at zero extra fee'
-              : `New share listings enter Pending Approval and remain hidden from public trading until verified · Listing fee: ${formatKsh(feeConfig.listingFeeKsh)}`}
+              ? 'Adjust your total share cap, AMM initial supply, or company details and resubmit at zero extra fee'
+              : `Define maximum Total Supply, fund Initial Supply on the AMM pool, and retain remaining shares in your creator wallet · Listing fee: ${formatKsh(feeConfig.listingFeeKsh)}`}
           </p>
         </div>
         {isResubmit && (
@@ -138,7 +224,7 @@ export function CreateStockPage() {
         <div className="p-3.5 bg-[#11161F] border border-[#1E2633] rounded-lg flex items-start gap-3 text-xs text-slate-300">
           <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div>
-            All submitted shares enter <span className="text-amber-400 font-semibold">Pending Approval</span>. Administrators check business registration numbers, duplicate listings, ownership details, and compliance before listing on Markets, Spot Terminal, or AMM Swap.
+            New shares enter <span className="text-amber-400 font-semibold">Pending Approval</span> with your initial AMM liquidity locked. Once verified by an administrator, the <span className="text-emerald-400 font-semibold">Initial Supply</span> activates on the AMM pool at your starting price and remains under <span className="font-mono">X·Y=K</span> pricing, while your remaining reserve stays in your wallet.
           </div>
         </div>
       )}
@@ -149,7 +235,7 @@ export function CreateStockPage() {
       >
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs text-slate-400 mb-1">Company Legal Name</label>
+            <label className="block text-xs text-slate-400 mb-1">Stock / Company Legal Name</label>
             <input
               type="text"
               required
@@ -207,31 +293,194 @@ export function CreateStockPage() {
             </select>
           </div>
 
+          {/* Total Supply beside Initial Supply */}
           <div>
-            <label className="block text-xs text-slate-400 mb-1">Initial Share Supply</label>
+            <label className="block text-xs text-slate-400 mb-1">
+              Total Supply <span className="text-slate-500">(Maximum share cap)</span>
+            </label>
             <input
               type="number"
-              min="1000"
-              step="1000"
+              min="1"
+              step="1"
               required
-              value={initialSupply}
-              onChange={(e) => setInitialSupply(e.target.value)}
-              className="w-full px-3 py-2 bg-[#0B0F15] border border-[#232B38] rounded font-mono text-sm text-white focus:outline-none focus:border-amber-500"
+              value={totalSupply}
+              onChange={(e) => setTotalSupply(e.target.value)}
+              placeholder="1000000"
+              className={`w-full px-3 py-2 bg-[#0B0F15] border rounded font-mono tabular-nums text-sm text-white focus:outline-none ${
+                economics.supplyExceeded
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : 'border-[#232B38] focus:border-amber-500'
+              }`}
             />
           </div>
 
           <div>
-            <label className="block text-xs text-slate-400 mb-1">Opening Valuation Price (KSH)</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-xs text-slate-400">
+                Initial Supply <span className="text-slate-500">(AMM pool shares)</span>
+              </label>
+              <button
+                type="button"
+                onClick={applyAffordableMaxInitial}
+                className="text-[11px] font-mono text-amber-400 hover:text-amber-300"
+              >
+                Max Affordable
+              </button>
+            </div>
             <input
               type="number"
-              min="0.5"
-              step="0.5"
+              min="1"
+              step="1"
+              required
+              value={initialSupply}
+              onChange={(e) => setInitialSupply(e.target.value)}
+              placeholder="1000"
+              className={`w-full px-3 py-2 bg-[#0B0F15] border rounded font-mono tabular-nums text-sm text-white focus:outline-none ${
+                economics.supplyExceeded || economics.insufficientAmmFunds
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : 'border-[#232B38] focus:border-amber-500'
+              }`}
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Initial Price (KSh per share)</label>
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
               required
               value={initialPrice}
               onChange={(e) => setInitialPrice(e.target.value)}
-              className="w-full px-3 py-2 bg-[#0B0F15] border border-[#232B38] rounded font-mono text-sm text-white focus:outline-none focus:border-amber-500"
+              placeholder="25.00"
+              className={`w-full px-3 py-2 bg-[#0B0F15] border rounded font-mono tabular-nums text-sm text-white focus:outline-none ${
+                economics.insufficientAmmFunds
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : 'border-[#232B38] focus:border-amber-500'
+              }`}
             />
           </div>
+
+          {/* Live Funding Snapshot beside Initial Price */}
+          <div className="bg-[#0B0F15] border border-[#1E2633] rounded px-3.5 py-2 flex flex-col justify-center gap-1 text-xs font-mono tabular-nums">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 font-sans">Required AMM Liquidity</span>
+              <span className={economics.insufficientAmmFunds ? 'text-rose-400 font-semibold' : 'text-emerald-400 font-semibold'}>
+                {formatKsh(economics.requiredLiquidity)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 font-sans inline-flex items-center gap-1">
+                <Wallet className="w-3 h-3" />
+                Your Wallet Balance
+              </span>
+              <span className="text-slate-100">{formatKsh(account.kshBalance)}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 font-sans">Remaining Creator Shares</span>
+              <span className="text-amber-300 font-semibold">
+                {economics.creatorReserve.toLocaleString()}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Validation Error Alert */}
+        {economics.validationError && (
+          <div
+            role="alert"
+            className="p-3.5 bg-rose-500/10 border border-rose-500/35 rounded-md flex items-start gap-2.5 text-xs text-rose-300"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+            <div>{economics.validationError}</div>
+          </div>
+        )}
+
+        {/* Pre-Submission Allocation & AMM Liquidity Preview */}
+        <div className="bg-[#0B0F15] border border-[#1E2633] rounded-md p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-white">Pre-Submission Issuance Preview</div>
+            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
+              {economics.canSubmit ? (
+                <span className="text-emerald-400 inline-flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  AMM Liquidity Validated
+                </span>
+              ) : (
+                <span className="text-rose-400">Action Blocked Until Valid</span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+            <div>
+              <div className="text-slate-500 font-sans text-[11px]">Total Shares</div>
+              <div className="text-white font-semibold mt-0.5">
+                {economics.parsedTotal.toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 font-sans text-[11px]">Initial AMM Shares</div>
+              <div className="text-emerald-400 font-semibold mt-0.5">
+                {economics.parsedInitial.toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 font-sans text-[11px]">Creator Reserve</div>
+              <div className="text-amber-300 font-semibold mt-0.5">
+                {economics.creatorReserve.toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 font-sans text-[11px]">Starting Price</div>
+              <div className="text-slate-100 font-semibold mt-0.5">
+                {formatKsh(economics.parsedPrice)}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 font-sans text-[11px]">Required Liquidity</div>
+              <div className="text-emerald-400 font-semibold mt-0.5">
+                {formatKsh(economics.requiredLiquidity)}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 pt-1">
+            <div className="h-2 w-full bg-[#161D27] rounded overflow-hidden flex">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-200"
+                style={{ width: `${economics.ammSharePct}%` }}
+              />
+              <div
+                className="h-full bg-amber-500/80 transition-all duration-200"
+                style={{ width: `${economics.reserveSharePct}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+              <span>
+                AMM Pool (Circulating): <span className="text-emerald-400">{economics.ammSharePct.toFixed(1)}%</span>
+              </span>
+              <span>
+                Creator Wallet Reserve: <span className="text-amber-300">{economics.reserveSharePct.toFixed(1)}%</span>
+              </span>
+            </div>
+          </div>
+
+          {isResubmit && (
+            <div className="pt-2 border-t border-[#1E2633] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+              <span>Previously Locked AMM Liquidity: {formatKsh(economics.prevLockedLiquidity)}</span>
+              <span>
+                Adjustment:{' '}
+                <span className={economics.additionalLiquidityNeeded > 0 ? 'text-amber-300' : 'text-emerald-400'}>
+                  {economics.additionalLiquidityNeeded > 0
+                    ? `-${formatKsh(economics.additionalLiquidityNeeded)} debit`
+                    : economics.additionalLiquidityNeeded < 0
+                      ? `+${formatKsh(Math.abs(economics.additionalLiquidityNeeded))} refund`
+                      : 'KSh 0.00'}
+                </span>
+              </span>
+            </div>
+          )}
         </div>
 
         <div>
@@ -294,34 +543,37 @@ export function CreateStockPage() {
         </div>
 
         <div className="pt-3 border-t border-[#1E2633] flex flex-wrap items-center justify-between gap-4 text-xs">
-          <div className="space-y-0.5">
-            <div className="text-slate-400">
+          <div className="space-y-0.5 font-mono tabular-nums">
+            <div className="text-slate-400 font-sans">
               {isResubmit ? (
                 <>
                   Resubmission Fee: <span className="font-mono font-semibold text-emerald-400">KSH 0.00</span> (already paid)
                 </>
               ) : (
                 <>
-                  Listing Submission Fee:{' '}
-                  <span className="font-mono font-semibold text-amber-400">{formatKsh(feeConfig.listingFeeKsh)}</span> → Platform Treasury
+                  Total Wallet Debit:{' '}
+                  <span className="font-mono font-semibold text-amber-400">{formatKsh(economics.netWalletDebit)}</span>{' '}
+                  <span className="text-slate-500">
+                    ({formatKsh(economics.requiredLiquidity)} AMM + {formatKsh(economics.listingFee)} fee)
+                  </span>
                 </>
               )}
             </div>
-            <div className="text-slate-500 font-mono">
+            <div className="text-slate-500">
               Main Wallet Balance: {formatKsh(account.kshBalance)}
             </div>
           </div>
 
           <button
             type="submit"
-            disabled={submitting || (!isResubmit && account.kshBalance < feeConfig.listingFeeKsh)}
+            disabled={submitting || !economics.canSubmit}
             className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm rounded-md transition-colors disabled:opacity-50 whitespace-nowrap"
           >
             {submitting
               ? 'Submitting...'
               : isResubmit
                 ? 'Save & Resubmit for Approval'
-                : `Submit Share for Approval (${formatKsh(feeConfig.listingFeeKsh)})`}
+                : `Submit Share & Lock Liquidity (${formatKsh(economics.netWalletDebit)})`}
           </button>
         </div>
       </form>

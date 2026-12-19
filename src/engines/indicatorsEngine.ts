@@ -45,19 +45,20 @@ export function generateMarketCandles(
     const wave = Math.sin(i * 0.24) * volatility * 0.55;
     const shock = (nextRand() - 0.48) * volatility;
     const open = price;
-    const close = i === count - 1 ? currentPrice : Math.max(1, open + driftPerBar + wave * 0.3 + shock);
+    const minFloor = Math.max(1e-12, currentPrice * 0.05);
+    const close = i === count - 1 ? currentPrice : Math.max(minFloor, open + driftPerBar + wave * 0.3 + shock);
     const wickUp = nextRand() * volatility * 0.7;
     const wickDown = nextRand() * volatility * 0.7;
     const high = Math.max(open, close) + wickUp;
-    const low = Math.max(0.5, Math.min(open, close) - wickDown);
+    const low = Math.max(Math.max(1e-12, currentPrice * 0.025), Math.min(open, close) - wickDown);
     const volume = Math.round(1800 + nextRand() * 9500 + Math.abs(close - open) * 240);
 
     candles.push({
       time,
-      open: Number(open.toFixed(2)),
-      high: Number(high.toFixed(2)),
-      low: Number(low.toFixed(2)),
-      close: Number(close.toFixed(2)),
+      open: Number(open.toFixed(12)),
+      high: Number(high.toFixed(12)),
+      low: Number(low.toFixed(12)),
+      close: Number(close.toFixed(12)),
       volume,
     });
     price = close;
@@ -103,17 +104,17 @@ export function computeTechnicalIndicators(candles: OhlcvCandle[]): ComputedIndi
     return arr.map((val, idx) => mapFn(val, candles[offset + idx].time));
   };
 
-  const sma20 = align(smaVals, (value, time) => ({ time, value: Number(value.toFixed(2)) }));
-  const ema12 = align(emaVals, (value, time) => ({ time, value: Number(value.toFixed(2)) }));
-  const bbUpper = align(bbVals, (v, time) => ({ time, value: Number(v.upper.toFixed(2)) }));
-  const bbLower = align(bbVals, (v, time) => ({ time, value: Number(v.lower.toFixed(2)) }));
-  const vwap = align(vwapVals, (value, time) => ({ time, value: Number(value.toFixed(2)) }));
+  const sma20 = align(smaVals, (value, time) => ({ time, value: Number(value.toFixed(12)) }));
+  const ema12 = align(emaVals, (value, time) => ({ time, value: Number(value.toFixed(12)) }));
+  const bbUpper = align(bbVals, (v, time) => ({ time, value: Number(v.upper.toFixed(12)) }));
+  const bbLower = align(bbVals, (v, time) => ({ time, value: Number(v.lower.toFixed(12)) }));
+  const vwap = align(vwapVals, (value, time) => ({ time, value: Number(value.toFixed(12)) }));
   const rsi14 = align(rsiVals, (value, time) => ({ time, value: Number(value.toFixed(2)) }));
   const macd = align(macdVals, (v, time) => ({
     time,
-    macd: Number((v.MACD ?? 0).toFixed(3)),
-    signal: Number((v.signal ?? 0).toFixed(3)),
-    histogram: Number((v.histogram ?? 0).toFixed(3)),
+    macd: Number((v.MACD ?? 0).toFixed(8)),
+    signal: Number((v.signal ?? 0).toFixed(8)),
+    histogram: Number((v.histogram ?? 0).toFixed(8)),
   }));
 
   // Linear regression over last 24 candles for AI trend & price forecast
@@ -160,7 +161,9 @@ export function computeTechnicalIndicators(candles: OhlcvCandle[]): ComputedIndi
     confidence = 79;
   }
 
-  const predictedNextPrice = Number(Math.max(0.5, lastPrice + slope * 3 + latestMacdHist * 0.25).toFixed(2));
+  const predictedNextPrice = Number(
+    Math.max(Math.max(1e-12, lastPrice * 0.05), lastPrice + slope * 3 + latestMacdHist * 0.25).toFixed(12),
+  );
 
   return {
     sma20,
@@ -175,13 +178,13 @@ export function computeTechnicalIndicators(candles: OhlcvCandle[]): ComputedIndi
       confidence,
       predictedNextPrice,
       rsi14: Number(latestRsi.toFixed(1)),
-      macdHistogram: Number(latestMacdHist.toFixed(3)),
-      sma20: Number(latestSma.toFixed(2)),
-      ema12: Number(latestEma.toFixed(2)),
-      vwap: Number(latestVwap.toFixed(2)),
-      atr14: Number(latestAtr.toFixed(2)),
-      supportLevel: Number(Math.max(recentLow, latestBbLower).toFixed(2)),
-      resistanceLevel: Number(Math.min(recentHigh, latestBbUpper).toFixed(2)),
+      macdHistogram: Number(latestMacdHist.toFixed(8)),
+      sma20: Number(latestSma.toFixed(12)),
+      ema12: Number(latestEma.toFixed(12)),
+      vwap: Number(latestVwap.toFixed(12)),
+      atr14: Number(latestAtr.toFixed(12)),
+      supportLevel: Number(Math.max(recentLow, latestBbLower).toFixed(12)),
+      resistanceLevel: Number(Math.min(recentHigh, latestBbUpper).toFixed(12)),
     },
   };
 }

@@ -463,13 +463,13 @@ export function AdminPage() {
                       {creatorOfSelected?.email ?? 'UID ' + activeReviewShare.creatorUid}
                     </div>
                   </div>
-                  <div className="p-3 bg-[#0B0F15] border border-[#1E2633] rounded">
-                    <div className="text-slate-500">Issuance Valuation</div>
-                    <div className="text-slate-200 font-mono font-semibold mt-0.5">
-                      {activeReviewShare.totalSupply.toLocaleString()} shares @ {formatKsh(activeReviewShare.currentPrice)}
+                  <div className="p-3 bg-[#0B0F15] border border-[#1E2633] rounded space-y-0.5">
+                    <div className="text-slate-500">Supply &amp; AMM Backing</div>
+                    <div className="text-slate-200 font-mono font-semibold tabular-nums">
+                      Cap {activeReviewShare.totalSupply.toLocaleString()} · AMM {activeReviewShare.initialSupply.toLocaleString()} @ {formatKsh(activeReviewShare.initialPrice || activeReviewShare.currentPrice)}
                     </div>
-                    <div className="text-slate-400 font-mono text-[11px]">
-                      Cap {formatCompactKsh(activeReviewShare.totalSupply * activeReviewShare.currentPrice)}
+                    <div className="text-slate-400 font-mono text-[11px] tabular-nums">
+                      Reserve {activeReviewShare.creatorReservedSupply.toLocaleString()} · Liquidity {formatCompactKsh(activeReviewShare.ammLiquidityAmount)}
                     </div>
                   </div>
                 </div>

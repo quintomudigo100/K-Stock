@@ -108,7 +108,7 @@ export function computeTradingFrame(req: WorkerComputeRequest): WorkerComputeRes
     (o) =>
       o.symbol === symbol &&
       (o.status === 'Open' || o.status === 'Partially Filled') &&
-      o.quantity - o.filledQuantity > 0.000001,
+      o.quantity - o.filledQuantity > 1e-12,
   );
 
   const bidMap = new Map<number, { qty: number; count: number }>();
@@ -117,7 +117,7 @@ export function computeTradingFrame(req: WorkerComputeRequest): WorkerComputeRes
   for (let i = 0; i < activeOrders.length; i++) {
     const o = activeOrders[i];
     const rem = Math.max(0, o.quantity - o.filledQuantity);
-    const priceKey = Math.round(o.price * 100) / 100;
+    const priceKey = Number(o.price.toFixed(12));
     const map = o.side === 'buy' ? bidMap : askMap;
     const cur = map.get(priceKey);
     if (cur) {
@@ -135,14 +135,14 @@ export function computeTradingFrame(req: WorkerComputeRequest): WorkerComputeRes
   let bidDepthKsh = 0;
   const bids: WorkerOrderBookLevel[] = sortedBids.slice(0, 14).map(([price, info]) => {
     bidCum += info.qty;
-    const totalKsh = Math.round(info.qty * price * 100) / 100;
+    const totalKsh = Number((info.qty * price).toFixed(8));
     bidDepthKsh += totalKsh;
     return {
       price,
-      quantity: Math.round(info.qty * 10000) / 10000,
+      quantity: Number(info.qty.toFixed(8)),
       totalKsh,
       orderCount: info.count,
-      cumulativeQty: Math.round(bidCum * 10000) / 10000,
+      cumulativeQty: Number(bidCum.toFixed(8)),
     };
   });
 
@@ -150,32 +150,32 @@ export function computeTradingFrame(req: WorkerComputeRequest): WorkerComputeRes
   let askDepthKsh = 0;
   const asks: WorkerOrderBookLevel[] = sortedAsks.slice(0, 14).map(([price, info]) => {
     askCum += info.qty;
-    const totalKsh = Math.round(info.qty * price * 100) / 100;
+    const totalKsh = Number((info.qty * price).toFixed(8));
     askDepthKsh += totalKsh;
     return {
       price,
-      quantity: Math.round(info.qty * 10000) / 10000,
+      quantity: Number(info.qty.toFixed(8)),
       totalKsh,
       orderCount: info.count,
-      cumulativeQty: Math.round(askCum * 10000) / 10000,
+      cumulativeQty: Number(askCum.toFixed(8)),
     };
   });
 
   const bestBid = bids.length > 0 ? bids[0].price : null;
   const bestAsk = asks.length > 0 ? asks[0].price : null;
   const spreadKsh =
-    bestBid !== null && bestAsk !== null ? Math.round((bestAsk - bestBid) * 100) / 100 : null;
+    bestBid !== null && bestAsk !== null ? Number((bestAsk - bestBid).toFixed(12)) : null;
   const midPrice =
     bestBid !== null && bestAsk !== null
-      ? Math.round(((bestAsk + bestBid) / 2) * 100) / 100
+      ? Number(((bestAsk + bestBid) / 2).toFixed(12))
       : bestBid ?? bestAsk;
   const spreadPct =
     spreadKsh !== null && midPrice && midPrice > 0
-      ? Math.round((spreadKsh / midPrice) * 100000) / 1000
+      ? Number(((spreadKsh / midPrice) * 100).toFixed(6))
       : null;
 
   const maxBookQty = Math.max(
-    1,
+    1e-12,
     ...asks.map((a) => a.cumulativeQty),
     ...bids.map((b) => b.cumulativeQty),
   );
@@ -278,29 +278,29 @@ export function computeTradingFrame(req: WorkerComputeRequest): WorkerComputeRes
       spreadPct,
       midPrice,
       maxBookQty,
-      bidDepthKsh: Math.round(bidDepthKsh * 100) / 100,
-      askDepthKsh: Math.round(askDepthKsh * 100) / 100,
+      bidDepthKsh: Number(bidDepthKsh.toFixed(8)),
+      askDepthKsh: Number(askDepthKsh.toFixed(8)),
       imbalanceRatio: Math.round(imbalanceRatio * 1000) / 1000,
     },
     analytics: {
-      buyVolumeKsh: Math.round(buyVolumeKsh * 100) / 100,
-      sellVolumeKsh: Math.round(sellVolumeKsh * 100) / 100,
-      netFlowKsh: Math.round((buyVolumeKsh - sellVolumeKsh) * 100) / 100,
-      recentVwap: Math.round(recentVwap * 100) / 100,
+      buyVolumeKsh: Number(buyVolumeKsh.toFixed(8)),
+      sellVolumeKsh: Number(sellVolumeKsh.toFixed(8)),
+      netFlowKsh: Number((buyVolumeKsh - sellVolumeKsh).toFixed(8)),
+      recentVwap: Number(recentVwap.toFixed(12)),
       volatilityPct: Math.round(volatilityPct * 100) / 100,
       momentumPct: Math.round(momentumPct * 100) / 100,
       tradeVelocityPerMin: recentCount1Min,
       isBreakout,
     },
     portfolio: {
-      totalShareValueKsh: Math.round(totalShareValueKsh * 100) / 100,
-      totalCostBasisKsh: Math.round(totalCostBasisKsh * 100) / 100,
-      unrealizedPnlKsh: Math.round(unrealizedPnlKsh * 100) / 100,
+      totalShareValueKsh: Number(totalShareValueKsh.toFixed(8)),
+      totalCostBasisKsh: Number(totalCostBasisKsh.toFixed(8)),
+      unrealizedPnlKsh: Number(unrealizedPnlKsh.toFixed(8)),
       unrealizedPnlPct: Math.round(unrealizedPnlPct * 100) / 100,
-      totalAccountEquityKsh: Math.round(totalAccountEquityKsh * 100) / 100,
+      totalAccountEquityKsh: Number(totalAccountEquityKsh.toFixed(8)),
       symbolQuantity,
-      symbolMarketValueKsh: Math.round(symbolMarketValueKsh * 100) / 100,
-      symbolPnlKsh: Math.round(symbolPnlKsh * 100) / 100,
+      symbolMarketValueKsh: Number(symbolMarketValueKsh.toFixed(8)),
+      symbolPnlKsh: Number(symbolPnlKsh.toFixed(8)),
     },
     fxParams: {
       particleCount,

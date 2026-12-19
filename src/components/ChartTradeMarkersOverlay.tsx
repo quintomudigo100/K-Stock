@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowDownRight, ArrowUpRight, Zap } from 'lucide-react';
 import { tradingEventBus } from '../engines/tradingEventBus';
-import type { NewTradeEvent } from '../types/exchange';
+import type { NewTradeEvent, PrecisionMode } from '../types/exchange';
+import { formatPrecisionKsh, formatPrecisionQty, MAX_SUPPORTED_PRECISION } from '../utils/formatters';
 
 export interface ChartExecutionMarker {
   id: string;
@@ -29,11 +30,17 @@ interface ChartTradeMarkersOverlayProps {
   symbol: string;
   latestCandleBullish: boolean;
   pulseEvent: { id: string; side: 'BUY' | 'SELL'; isLarge: boolean } | null;
+  pricePrecision?: PrecisionMode;
+  referenceValues?: number[];
+  assetMaxPrecision?: number;
 }
 
 export function ChartTradeMarkersOverlay({
   symbol,
   pulseEvent,
+  pricePrecision = 'auto',
+  referenceValues = [],
+  assetMaxPrecision = MAX_SUPPORTED_PRECISION,
 }: ChartTradeMarkersOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sparksRef = useRef<CanvasSpark[]>([]);
@@ -114,7 +121,7 @@ export function ChartTradeMarkersOverlay({
           price,
           totalKsh,
           isLarge,
-          label: `${side} ${side === 'BUY' ? '+' : '-'}${qty.toLocaleString()} ${symbol}`,
+          label: `${side} ${side === 'BUY' ? '+' : '-'}${formatPrecisionQty(qty, pricePrecision, assetMaxPrecision)} ${symbol}`,
         };
 
         setMarkers((prev) => [marker, ...prev].slice(0, 4));
@@ -207,7 +214,9 @@ export function ChartTradeMarkersOverlay({
                 <ArrowDownRight className="w-3 h-3 shrink-0" />
               )}
               <span className="font-semibold">{m.label}</span>
-              <span className="text-slate-300">@ KSH {m.price.toFixed(2)}</span>
+              <span className="text-slate-300">
+                @ {formatPrecisionKsh(m.price, pricePrecision, referenceValues, assetMaxPrecision)}
+              </span>
             </motion.div>
           ))}
         </AnimatePresence>

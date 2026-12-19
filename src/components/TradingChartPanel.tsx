@@ -22,11 +22,18 @@ import type {
   CompanyStock,
   NewTradeEvent,
   OhlcvCandle,
+  PrecisionMode,
   TechnicalAnalysisSummary,
   Timeframe,
   TradeExecution,
 } from '../types/exchange';
-import { formatKsh } from '../utils/formatters';
+import {
+  formatPrecisionKsh,
+  formatPrecisionPrice,
+  formatPrecisionQty,
+  MAX_SUPPORTED_PRECISION,
+  resolvePrecisionConfig,
+} from '../utils/formatters';
 import { ChartD3Overlay } from './ChartD3Overlay';
 import { ChartTradeMarkersOverlay } from './ChartTradeMarkersOverlay';
 
@@ -47,6 +54,8 @@ interface TradingChartPanelProps {
   onTimeframeChange: (tf: Timeframe) => void;
   trades?: TradeExecution[];
   orders?: ClobOrder[];
+  pricePrecision?: PrecisionMode;
+  assetMaxPrecision?: number;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1s', '1m', '5m', '15m', '1h', '1D'];
@@ -57,6 +66,8 @@ export function TradingChartPanel({
   onTimeframeChange,
   trades = [],
   orders = [],
+  pricePrecision = 'auto',
+  assetMaxPrecision = MAX_SUPPORTED_PRECISION,
 }: TradingChartPanelProps) {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartViewportRef = useRef<HTMLDivElement | null>(null);
@@ -124,6 +135,28 @@ export function TradingChartPanel({
     [company.symbol, orders],
   );
 
+  const referenceValues = useMemo(() => {
+    const vals: number[] = [company.currentPrice, company.prevPrice24h, animatedPrice];
+    if (latestCandle) {
+      vals.push(latestCandle.open, latestCandle.high, latestCandle.low, latestCandle.close);
+    }
+    for (let i = 0; i < trades.length && i < 20; i++) {
+      if (trades[i].symbol === company.symbol) vals.push(trades[i].price);
+    }
+    for (let i = 0; i < orders.length && i < 20; i++) {
+      if (orders[i].symbol === company.symbol) vals.push(orders[i].price);
+    }
+    return vals.filter((v) => Number.isFinite(v) && v > 0);
+  }, [company.symbol, company.currentPrice, company.prevPrice24h, animatedPrice, latestCandle, trades, orders]);
+
+  const resolvedPrecision = useMemo(
+    () => resolvePrecisionConfig(pricePrecision, referenceValues, assetMaxPrecision),
+    [pricePrecision, referenceValues, assetMaxPrecision],
+  );
+
+  const precisionRef = useRef({ pricePrecision, assetMaxPrecision, referenceValues });
+  precisionRef.current = { pricePrecision, assetMaxPrecision, referenceValues };
+
   const syncPriceBoundsFromCandles = useCallback((list: OhlcvCandle[]) => {
     if (list.length === 0) return;
     const windowCandles = list.slice(-48);
@@ -134,8 +167,8 @@ export function TradingChartPanel({
       if (windowCandles[i].high > max) max = windowCandles[i].high;
     }
     if (Number.isFinite(min) && Number.isFinite(max)) {
-      const pad = Math.max(0.25, (max - min) * 0.12);
-      setPriceBounds({ min: min - pad, max: max + pad });
+      const pad = Math.max(Math.max(1e-12, Math.abs(min) * 0.02), (max - min) * 0.12);
+      setPriceBounds({ min: Math.max(0, min - pad), max: max + pad });
     }
   }, []);
 
@@ -288,11 +321,31 @@ export function TradingChartPanel({
         timeVisible: true,
         secondsVisible: timeframe === '1s',
       },
+      localization: {
+        priceFormatter: (price: number) =>
+          formatPrecisionPrice(
+            price,
+            precisionRef.current.pricePrecision,
+            precisionRef.current.referenceValues,
+            precisionRef.current.assetMaxPrecision,
+          ),
+      },
       width: container.clientWidth,
       height: isFullscreen ? 500 : 380,
     });
 
     chartRef.current = chart;
+
+    const initDecimals = resolvePrecisionConfig(
+      precisionRef.current.pricePrecision,
+      initialCandles.flatMap((c) => [c.open, c.high, c.low, c.close]),
+      precisionRef.current.assetMaxPrecision,
+    ).resolvedDecimals;
+    const initPriceFormat = {
+      type: 'price' as const,
+      precision: initDecimals,
+      minMove: Math.max(1e-12, Math.pow(10, -initDecimals)),
+    };
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#10B981',
@@ -300,6 +353,7 @@ export function TradingChartPanel({
       borderVisible: false,
       wickUpColor: '#10B981',
       wickDownColor: '#EF4444',
+      priceFormat: initPriceFormat,
     });
     candleSeriesRef.current = candleSeries;
 
@@ -421,6 +475,38 @@ export function TradingChartPanel({
     syncPriceBoundsFromCandles,
   ]);
 
+  // Apply precision updates live to chart scale, crosshair, and overlays without tearing down the chart
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    const decimals = Math.max(2, Math.min(MAX_SUPPORTED_PRECISION, resolvedPrecision.resolvedDecimals));
+    const minMove = Math.max(1e-12, Math.pow(10, -decimals));
+    const priceFormat = {
+      type: 'price' as const,
+      precision: decimals,
+      minMove,
+    };
+
+    chart.applyOptions({
+      localization: {
+        priceFormatter: (price: number) =>
+          formatPrecisionPrice(
+            price,
+            precisionRef.current.pricePrecision,
+            precisionRef.current.referenceValues,
+            precisionRef.current.assetMaxPrecision,
+          ),
+      },
+    });
+    candleSeriesRef.current?.applyOptions({ priceFormat });
+    smaSeriesRef.current?.applyOptions({ priceFormat });
+    emaSeriesRef.current?.applyOptions({ priceFormat });
+    vwapSeriesRef.current?.applyOptions({ priceFormat });
+    bbUpperRef.current?.applyOptions({ priceFormat });
+    bbLowerRef.current?.applyOptions({ priceFormat });
+  }, [pricePrecision, resolvedPrecision.resolvedDecimals, assetMaxPrecision]);
+
   // Real-time NEW_TRADE event stream subscription
   useEffect(() => {
     const unsub = tradingEventBus.subscribe((ev) => {
@@ -486,13 +572,13 @@ export function TradingChartPanel({
   useEffect(() => {
     const tail = candlesRef.current[candlesRef.current.length - 1];
     if (!tail || company.currentPrice <= 0) return;
-    if (Math.abs(tail.close - company.currentPrice) <= 0.01) return;
+    if (Math.abs(tail.close - company.currentPrice) <= 1e-12) return;
 
     const syntheticTick: NewTradeEvent = {
       event: 'NEW_TRADE',
       symbol: company.symbol,
       price: company.currentPrice,
-      quantity: 0.0001,
+      quantity: 1e-8,
       side: company.currentPrice >= tail.close ? 'BUY' : 'SELL',
       timestamp: Date.now(),
       source: 'liquidity',
@@ -695,13 +781,13 @@ export function TradingChartPanel({
       {/* Real-Time Animated OHLCV Readout Strip */}
       {latestCandle && (
         <div className="flex flex-wrap items-center gap-4 px-4 py-1.5 text-xs font-mono tabular-nums text-slate-400 border-b border-[#1E2633]/60 bg-[#0D1117]">
-          <span>O {latestCandle.open.toFixed(2)}</span>
-          <span>H {latestCandle.high.toFixed(2)}</span>
-          <span>L {latestCandle.low.toFixed(2)}</span>
+          <span>O {formatPrecisionPrice(latestCandle.open, pricePrecision, referenceValues, assetMaxPrecision)}</span>
+          <span>H {formatPrecisionPrice(latestCandle.high, pricePrecision, referenceValues, assetMaxPrecision)}</span>
+          <span>L {formatPrecisionPrice(latestCandle.low, pricePrecision, referenceValues, assetMaxPrecision)}</span>
           <span className={animatedPrice >= latestCandle.open ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-            C {animatedPrice.toFixed(2)}
+            C {formatPrecisionPrice(animatedPrice, pricePrecision, referenceValues, assetMaxPrecision)}
           </span>
-          <span>Vol {latestCandle.volume.toLocaleString()}</span>
+          <span>Vol {formatPrecisionQty(latestCandle.volume, pricePrecision, assetMaxPrecision)}</span>
           <span
             className={`ml-auto ${
               indexedOrderbook.dominance === 'buyer'
@@ -742,6 +828,9 @@ export function TradingChartPanel({
           symbol={company.symbol}
           latestCandleBullish={latestCandle ? latestCandle.close >= latestCandle.open : true}
           pulseEvent={pulseEvent}
+          pricePrecision={pricePrecision}
+          referenceValues={referenceValues}
+          assetMaxPrecision={assetMaxPrecision}
         />
 
         <svg
@@ -793,8 +882,12 @@ export function TradingChartPanel({
                 Histogram: {summary.macdHistogram >= 0 ? '+' : ''}
                 {summary.macdHistogram}
               </span>
-              <span className="text-slate-400">ATR (14): {summary.atr14}</span>
-              <span className="text-slate-400">VWAP: {formatKsh(summary.vwap)}</span>
+              <span className="text-slate-400">
+                ATR (14): {formatPrecisionPrice(summary.atr14, pricePrecision, referenceValues, assetMaxPrecision)}
+              </span>
+              <span className="text-slate-400">
+                VWAP: {formatPrecisionKsh(summary.vwap, pricePrecision, referenceValues, assetMaxPrecision)}
+              </span>
             </div>
           )}
         </div>
@@ -818,15 +911,21 @@ export function TradingChartPanel({
         </div>
         <div>
           <div className="text-slate-500">Regression Target</div>
-          <div className="font-mono font-semibold text-slate-100 mt-0.5">{formatKsh(summary.predictedNextPrice)}</div>
+          <div className="font-mono font-semibold text-slate-100 mt-0.5">
+            {formatPrecisionKsh(summary.predictedNextPrice, pricePrecision, referenceValues, assetMaxPrecision)}
+          </div>
         </div>
         <div>
           <div className="text-slate-500">Support Floor</div>
-          <div className="font-mono text-emerald-400 mt-0.5">{formatKsh(summary.supportLevel)}</div>
+          <div className="font-mono text-emerald-400 mt-0.5">
+            {formatPrecisionKsh(summary.supportLevel, pricePrecision, referenceValues, assetMaxPrecision)}
+          </div>
         </div>
         <div>
           <div className="text-slate-500">Resistance Ceiling</div>
-          <div className="font-mono text-rose-400 mt-0.5">{formatKsh(summary.resistanceLevel)}</div>
+          <div className="font-mono text-rose-400 mt-0.5">
+            {formatPrecisionKsh(summary.resistanceLevel, pricePrecision, referenceValues, assetMaxPrecision)}
+          </div>
         </div>
       </div>
     </div>

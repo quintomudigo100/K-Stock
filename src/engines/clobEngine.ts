@@ -80,13 +80,13 @@ export function getSpotPricingFromDex(
   const hasPool = Boolean(pool && pool.shareReserve > 0 && pool.kshReserve > 0);
   const rawDex = hasPool && pool
     ? new Decimal(pool.kshReserve).div(pool.shareReserve)
-    : new Decimal(Math.max(0.01, companyPrice));
+    : new Decimal(Math.max(1e-12, companyPrice));
   const rate = new Decimal(spreadRate);
 
   return {
-    dexReferencePrice: Number(rawDex.toFixed(4)),
-    buyPrice: Number(rawDex.mul(new Decimal(1).plus(rate)).toFixed(4)),
-    sellPrice: Number(rawDex.mul(new Decimal(1).minus(rate)).toFixed(4)),
+    dexReferencePrice: rawDex.toDecimalPlaces(12).toNumber(),
+    buyPrice: rawDex.mul(new Decimal(1).plus(rate)).toDecimalPlaces(12).toNumber(),
+    sellPrice: rawDex.mul(new Decimal(1).minus(rate)).toDecimalPlaces(12).toNumber(),
     spreadRate: rate.toNumber(),
     hasPool,
   };
@@ -106,7 +106,7 @@ export function buildOrderBookSnapshot(symbol: string, orders: ClobOrder[]): Ord
     (o) =>
       o.symbol === symbol &&
       (o.status === 'Open' || o.status === 'Partially Filled') &&
-      o.quantity - o.filledQuantity > 0.000001,
+      o.quantity - o.filledQuantity > 1e-12,
   );
 
   const bidMap = new Map<number, { qty: Decimal; count: number }>();
@@ -114,7 +114,7 @@ export function buildOrderBookSnapshot(symbol: string, orders: ClobOrder[]): Ord
 
   for (const order of active) {
     const remaining = new Decimal(order.quantity).minus(order.filledQuantity);
-    const priceKey = Number(new Decimal(order.price).toFixed(2));
+    const priceKey = new Decimal(order.price).toDecimalPlaces(12).toNumber();
     const target = order.side === 'buy' ? bidMap : askMap;
     const existing = target.get(priceKey) ?? { qty: new Decimal(0), count: 0 };
     target.set(priceKey, {
@@ -131,10 +131,10 @@ export function buildOrderBookSnapshot(symbol: string, orders: ClobOrder[]): Ord
     bidCum = bidCum.plus(info.qty);
     return {
       price,
-      quantity: Number(info.qty.toFixed(4)),
-      totalKsh: Number(info.qty.mul(price).toFixed(2)),
+      quantity: info.qty.toDecimalPlaces(8).toNumber(),
+      totalKsh: info.qty.mul(price).toDecimalPlaces(8).toNumber(),
       orderCount: info.count,
-      cumulativeQty: Number(bidCum.toFixed(4)),
+      cumulativeQty: bidCum.toDecimalPlaces(8).toNumber(),
     };
   });
 
@@ -143,10 +143,10 @@ export function buildOrderBookSnapshot(symbol: string, orders: ClobOrder[]): Ord
     askCum = askCum.plus(info.qty);
     return {
       price,
-      quantity: Number(info.qty.toFixed(4)),
-      totalKsh: Number(info.qty.mul(price).toFixed(2)),
+      quantity: info.qty.toDecimalPlaces(8).toNumber(),
+      totalKsh: info.qty.mul(price).toDecimalPlaces(8).toNumber(),
       orderCount: info.count,
-      cumulativeQty: Number(askCum.toFixed(4)),
+      cumulativeQty: askCum.toDecimalPlaces(8).toNumber(),
     };
   });
 
@@ -154,15 +154,15 @@ export function buildOrderBookSnapshot(symbol: string, orders: ClobOrder[]): Ord
   const bestAsk = asks.length > 0 ? asks[0].price : null;
   const spreadKsh =
     bestBid !== null && bestAsk !== null
-      ? Number(new Decimal(bestAsk).minus(bestBid).toFixed(2))
+      ? new Decimal(bestAsk).minus(bestBid).toDecimalPlaces(12).toNumber()
       : null;
   const midPrice =
     bestBid !== null && bestAsk !== null
-      ? Number(new Decimal(bestBid).plus(bestAsk).div(2).toFixed(2))
+      ? new Decimal(bestBid).plus(bestAsk).div(2).toDecimalPlaces(12).toNumber()
       : bestBid ?? bestAsk;
   const spreadPct =
     spreadKsh !== null && midPrice && midPrice > 0
-      ? Number(new Decimal(spreadKsh).div(midPrice).mul(100).toFixed(3))
+      ? Number(new Decimal(spreadKsh).div(midPrice).mul(100).toFixed(4))
       : null;
 
   return {
@@ -246,7 +246,7 @@ export function matchClobOrder(params: {
         o.side === counterSide &&
         o.userUid !== params.userUid &&
         (o.status === 'Open' || o.status === 'Partially Filled') &&
-        o.quantity - o.filledQuantity > 0.000001,
+        o.quantity - o.filledQuantity > 1e-12,
     )
     .sort((a, b) => {
       if (params.side === 'buy') {
@@ -291,7 +291,7 @@ export function matchClobOrder(params: {
     filledQty = filledQty.plus(matchQty);
     totalVolumeKsh = totalVolumeKsh.plus(notionalKsh);
     totalSpreadFeeKsh = totalSpreadFeeKsh.plus(feeKsh);
-    lastTradePrice = Number(execPrice.toFixed(4));
+    lastTradePrice = execPrice.toDecimalPlaces(12).toNumber();
 
     if (params.side === 'buy') {
       const cappedByLimit =
@@ -304,9 +304,9 @@ export function matchClobOrder(params: {
         orderId: maker.id,
         recipientUid: maker.userUid,
         symbol: params.symbol,
-        creditKsh: Number(sellerCredit.toFixed(2)),
+        creditKsh: sellerCredit.toDecimalPlaces(8).toNumber(),
         creditShares: 0,
-        execPrice: Number(execPrice.toFixed(2)),
+        execPrice: execPrice.toDecimalPlaces(12).toNumber(),
       });
     } else {
       // Taker (seller) receives notional minus 0.1% spread
@@ -319,18 +319,18 @@ export function matchClobOrder(params: {
         recipientUid: maker.userUid,
         symbol: params.symbol,
         creditKsh: 0,
-        creditShares: Number(matchQty.toFixed(6)),
-        execPrice: Number(execPrice.toFixed(2)),
+        creditShares: matchQty.toDecimalPlaces(8).toNumber(),
+        execPrice: execPrice.toDecimalPlaces(12).toNumber(),
       });
     }
 
     const newMakerFilled = new Decimal(maker.filledQuantity).plus(matchQty).toNumber();
     const makerStatus: OrderLifecycleStatus =
-      newMakerFilled >= maker.quantity - 0.000001 ? 'Settled' : 'Partially Filled';
+      newMakerFilled >= maker.quantity - 1e-12 ? 'Settled' : 'Partially Filled';
 
     updatedCounterOrders.push({
       ...maker,
-      filledQuantity: Number(newMakerFilled.toFixed(6)),
+      filledQuantity: new Decimal(newMakerFilled).toDecimalPlaces(8).toNumber(),
       status: makerStatus,
       updatedAt: now,
     });
@@ -342,10 +342,10 @@ export function matchClobOrder(params: {
       sellerUid: params.side === 'sell' ? params.userUid : maker.userUid,
       executionType: 'CLOB',
       side: params.side,
-      price: Number(execPrice.toFixed(2)),
-      quantity: Number(matchQty.toFixed(6)),
-      totalKsh: Number(notionalKsh.toFixed(2)),
-      feeKsh: Number(feeKsh.toFixed(4)),
+      price: execPrice.toDecimalPlaces(12).toNumber(),
+      quantity: matchQty.toDecimalPlaces(8).toNumber(),
+      totalKsh: notionalKsh.toDecimalPlaces(8).toNumber(),
+      feeKsh: feeKsh.toDecimalPlaces(8).toNumber(),
       createdAt: now,
     };
 
@@ -385,17 +385,15 @@ export function matchClobOrder(params: {
     let marketPriceAfter = spot.dexReferencePrice;
     if (params.pool && params.pool.shareReserve > 0 && params.pool.kshReserve > 0) {
       if (params.side === 'buy' && params.pool.shareReserve > qtyNum * 1.02) {
-        const nextShares = Number(new Decimal(params.pool.shareReserve).minus(qtyNum).toFixed(6));
-        const nextKsh = Number(new Decimal(params.pool.kshReserve).plus(baseNotional).toFixed(4));
-        const nextK = Number(new Decimal(nextShares).mul(nextKsh).toFixed(4));
-        marketPriceAfter = Number(new Decimal(nextKsh).div(nextShares).toFixed(4));
+        const nextShares = new Decimal(params.pool.shareReserve).minus(qtyNum).toDecimalPlaces(8).toNumber();
+        const nextKsh = new Decimal(params.pool.kshReserve).plus(baseNotional).toDecimalPlaces(8).toNumber();
+        const nextK = new Decimal(nextShares).mul(nextKsh).toDecimalPlaces(8).toNumber();
+        marketPriceAfter = new Decimal(nextKsh).div(nextShares).toDecimalPlaces(12).toNumber();
         poolMutation = {
           shareReserve: nextShares,
           kshReserve: nextKsh,
           kInvariant: nextK,
-          feesEarnedTreasuryKsh: Number(
-            new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toFixed(4),
-          ),
+          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toDecimalPlaces(8).toNumber(),
           swapCount: params.pool.swapCount + 1,
           spotPriceAfter: marketPriceAfter,
         };
@@ -403,24 +401,22 @@ export function matchClobOrder(params: {
         params.side === 'sell' &&
         params.pool.kshReserve > baseNotional.toNumber() * 1.02
       ) {
-        const nextShares = Number(new Decimal(params.pool.shareReserve).plus(qtyNum).toFixed(6));
-        const nextKsh = Number(new Decimal(params.pool.kshReserve).minus(baseNotional).toFixed(4));
-        const nextK = Number(new Decimal(nextShares).mul(nextKsh).toFixed(4));
-        marketPriceAfter = Number(new Decimal(nextKsh).div(nextShares).toFixed(4));
+        const nextShares = new Decimal(params.pool.shareReserve).plus(qtyNum).toDecimalPlaces(8).toNumber();
+        const nextKsh = new Decimal(params.pool.kshReserve).minus(baseNotional).toDecimalPlaces(8).toNumber();
+        const nextK = new Decimal(nextShares).mul(nextKsh).toDecimalPlaces(8).toNumber();
+        marketPriceAfter = new Decimal(nextKsh).div(nextShares).toDecimalPlaces(12).toNumber();
         poolMutation = {
           shareReserve: nextShares,
           kshReserve: nextKsh,
           kInvariant: nextK,
-          feesEarnedTreasuryKsh: Number(
-            new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toFixed(4),
-          ),
+          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toDecimalPlaces(8).toNumber(),
           swapCount: params.pool.swapCount + 1,
           spotPriceAfter: marketPriceAfter,
         };
       }
     }
 
-    lastTradePrice = Number(execPrice.toFixed(4));
+    lastTradePrice = execPrice.toDecimalPlaces(12).toNumber();
 
     const trade: TradeExecution = {
       id: `trd-${uuidv4().slice(0, 12)}`,
@@ -429,10 +425,10 @@ export function matchClobOrder(params: {
       sellerUid: params.side === 'sell' ? params.userUid : `dex-${params.symbol}`,
       executionType: 'CLOB',
       side: params.side,
-      price: Number(execPrice.toFixed(2)),
+      price: execPrice.toDecimalPlaces(12).toNumber(),
       quantity: qtyNum,
-      totalKsh: Number(totalExecKsh.toFixed(2)),
-      feeKsh: Number(spreadRevenue.toFixed(4)),
+      totalKsh: totalExecKsh.toDecimalPlaces(8).toNumber(),
+      feeKsh: spreadRevenue.toDecimalPlaces(8).toNumber(),
       createdAt: now,
     };
 
@@ -442,7 +438,7 @@ export function matchClobOrder(params: {
 
   // Step 3: Compute Order Lifecycle Status & Taker Asset Deltas (locking unfilled limit balances)
   let incomingStatus: OrderLifecycleStatus = 'Open';
-  if (filledQty.gte(new Decimal(params.quantity).minus(0.000001))) {
+  if (filledQty.gte(new Decimal(params.quantity).minus(1e-12))) {
     incomingStatus = 'Settled';
   } else if (params.orderType === 'market') {
     incomingStatus = filledQty.gt(0) ? 'Settled' : 'Cancelled';
@@ -450,30 +446,30 @@ export function matchClobOrder(params: {
     incomingStatus = 'Partially Filled';
   }
 
-  const remainingNum = Math.max(0, Number(remainingQty.toFixed(6)));
+  const remainingNum = Math.max(0, remainingQty.toDecimalPlaces(8).toNumber());
   const lockedKshRemaining =
     params.orderType === 'limit' && params.side === 'buy' && remainingNum > 0
-      ? Number(new Decimal(params.price).mul(remainingNum).toFixed(2))
+      ? new Decimal(params.price).mul(remainingNum).toDecimalPlaces(8).toNumber()
       : 0;
 
   // For limit buys, total KSH deducted from wallet = executed cost + KSH locked for unfilled portion
   const takerKshDelta =
     params.side === 'buy'
-      ? Number(takerKshSpentOrReceived.minus(lockedKshRemaining).toFixed(2))
-      : Number(takerKshSpentOrReceived.toFixed(2));
+      ? takerKshSpentOrReceived.minus(lockedKshRemaining).toDecimalPlaces(8).toNumber()
+      : takerKshSpentOrReceived.toDecimalPlaces(8).toNumber();
 
   // Unused KSH released if limit buy executed below limit price
   const maxLimitLock = new Decimal(params.price).mul(params.quantity);
   const unusedKshRefunded =
     params.orderType === 'limit' && params.side === 'buy' && filledQty.gt(0)
-      ? Math.max(0, Number(maxLimitLock.plus(takerKshDelta).toFixed(2)))
+      ? Math.max(0, maxLimitLock.plus(takerKshDelta).toDecimalPlaces(8).toNumber())
       : 0;
 
   // For buys, user gains filled shares; for sells, user deducts full submitted quantity (locked + sold)
   const takerShareDelta =
     params.side === 'buy'
-      ? Number(filledQty.toFixed(6))
-      : -Number(new Decimal(params.quantity).toFixed(6));
+      ? filledQty.toDecimalPlaces(8).toNumber()
+      : -new Decimal(params.quantity).toDecimalPlaces(8).toNumber();
 
   const incomingOrder: ClobOrder = {
     id: orderId,
@@ -481,9 +477,15 @@ export function matchClobOrder(params: {
     userUid: params.userUid,
     side: params.side,
     orderType: params.orderType,
-    price: Number(new Decimal(lastTradePrice ?? params.price).toFixed(2)),
-    quantity: Number(new Decimal(params.quantity).toFixed(6)),
-    filledQuantity: Number(filledQty.toFixed(6)),
+    price: new Decimal(
+      incomingStatus === 'Open' || incomingStatus === 'Partially Filled'
+        ? params.price
+        : (lastTradePrice ?? params.price),
+    )
+      .toDecimalPlaces(12)
+      .toNumber(),
+    quantity: new Decimal(params.quantity).toDecimalPlaces(8).toNumber(),
+    filledQuantity: filledQty.toDecimalPlaces(8).toNumber(),
     status: incomingStatus,
     createdAt: now,
     updatedAt: now,
@@ -498,8 +500,8 @@ export function matchClobOrder(params: {
     executedTrades,
     poolMutation,
     lastTradePrice,
-    totalVolumeKsh: Number(totalVolumeKsh.toFixed(2)),
-    totalSpreadFeeKsh: Number(totalSpreadFeeKsh.toFixed(4)),
+    totalVolumeKsh: totalVolumeKsh.toDecimalPlaces(8).toNumber(),
+    totalSpreadFeeKsh: totalSpreadFeeKsh.toDecimalPlaces(8).toNumber(),
     takerKshDelta,
     takerShareDelta,
     lockedKshRemaining,

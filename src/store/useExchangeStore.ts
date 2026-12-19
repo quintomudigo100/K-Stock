@@ -16,6 +16,7 @@ import { create } from 'zustand';
 import { INITIAL_FEE_CONFIG, INITIAL_TREASURY } from '../data/seedMarket';
 import { computeAddLiquidity, quoteAmmSwap } from '../engines/ammEngine';
 import { getSpotPricingFromDex, matchClobOrder } from '../engines/clobEngine';
+import { buildHybridOrderBook, computeSyncedAmmPrice } from '../engines/hybridOrderbookEngine';
 import { startTradeLifecycleActor } from '../engines/tradeLifecycleMachine';
 import { tradingEventBus } from '../engines/tradingEventBus';
 import { enqueueWalletTransferJob, startWalletTransferActor } from '../engines/walletTransferWorkflow';
@@ -34,11 +35,14 @@ import {
   type MarketStateStatus,
   type NavPage,
   type NewTradeEvent,
+  type OrderBookRecord,
   type OrderSide,
   type OrderType,
   type PlatformFeeConfig,
   type PlatformTreasury,
+  type PrecisionMode,
   type ShareHolding,
+  type SpreadConfigMode,
   type Timeframe,
   type TradeExecution,
   type TradeSettlementState,
@@ -61,6 +65,8 @@ interface ExchangeState {
   selectedSymbol: string;
   editingShareSymbol: string | null;
   timeframe: Timeframe;
+  pricePrecision: PrecisionMode;
+  spreadMode: SpreadConfigMode;
   authReady: boolean;
   isAuthenticated: boolean;
   marketStatus: MarketStateStatus;
@@ -71,6 +77,7 @@ interface ExchangeState {
   companies: CompanyStock[];
   pools: LiquidityPool[];
   orders: ClobOrder[];
+  orderBooks: OrderBookRecord[];
   trades: TradeExecution[];
   escrowProviders: EscrowProvider[];
   escrowTransactions: EscrowTransaction[];
@@ -105,12 +112,15 @@ interface ExchangeState {
   setSelectedSymbol: (symbol: string) => void;
   setEditingShareSymbol: (symbol: string | null) => void;
   setTimeframe: (tf: Timeframe) => void;
+  setPricePrecision: (mode: PrecisionMode) => void;
+  setSpreadMode: (mode: SpreadConfigMode) => void;
   setAuthState: (ready: boolean, isAuth: boolean, account?: UserAccount) => void;
   setAllUsers: (users: UserAccount[]) => void;
   setHoldings: (holdings: ShareHolding[]) => void;
   setCompanies: (companies: CompanyStock[]) => void;
   setPools: (pools: LiquidityPool[]) => void;
   setOrders: (orders: ClobOrder[]) => void;
+  setOrderBooks: (books: OrderBookRecord[]) => void;
   setTrades: (trades: TradeExecution[]) => void;
   setEscrowProviders: (providers: EscrowProvider[]) => void;
   setEscrowTransactions: (txs: EscrowTransaction[]) => void;
@@ -133,6 +143,7 @@ interface ExchangeState {
     sector: string;
     description: string;
     logoUrl: string;
+    totalSupply: number;
     initialSupply: number;
     initialPrice: number;
   }) => Promise<boolean>;
@@ -144,6 +155,7 @@ interface ExchangeState {
       sector: string;
       description: string;
       logoUrl: string;
+      totalSupply: number;
       initialSupply: number;
       initialPrice: number;
     },
@@ -240,11 +252,29 @@ const DEFAULT_GUEST_ACCOUNT: UserAccount = {
   updatedAt: new Date().toISOString(),
 };
 
+const PRECISION_STORAGE_KEY = 'kstock_spot_precision';
+
+function loadInitialPrecision(): PrecisionMode {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const raw = window.localStorage.getItem(PRECISION_STORAGE_KEY);
+    if (raw === 'auto' || raw === 'full') return raw;
+    if (raw === '2' || raw === '4' || raw === '6' || raw === '8') {
+      return Number(raw) as PrecisionMode;
+    }
+  } catch {
+    // Ignore storage read restrictions
+  }
+  return 'auto';
+}
+
 export const useExchangeStore = create<ExchangeState>((set, get) => ({
   activePage: 'dashboard',
   selectedSymbol: '',
   editingShareSymbol: null,
   timeframe: '1h',
+  pricePrecision: loadInitialPrecision(),
+  spreadMode: 'auto',
   authReady: false,
   isAuthenticated: false,
   marketStatus: 'Live',
@@ -255,6 +285,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   companies: [],
   pools: [],
   orders: [],
+  orderBooks: [],
   trades: [],
   escrowProviders: [],
   escrowTransactions: [],
@@ -275,6 +306,15 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   setSelectedSymbol: (selectedSymbol) => set({ selectedSymbol }),
   setEditingShareSymbol: (editingShareSymbol) => set({ editingShareSymbol }),
   setTimeframe: (timeframe) => set({ timeframe }),
+  setPricePrecision: (pricePrecision) => {
+    try {
+      window.localStorage.setItem(PRECISION_STORAGE_KEY, String(pricePrecision));
+    } catch {
+      // Ignore storage restrictions
+    }
+    set({ pricePrecision });
+  },
+  setSpreadMode: (spreadMode) => set({ spreadMode }),
   setAuthState: (authReady, isAuthenticated, account) =>
     set((state) => ({
       authReady,
@@ -312,6 +352,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     }),
   setPools: (pools) => set({ pools }),
   setOrders: (orders) => set({ orders }),
+  setOrderBooks: (orderBooks) => set({ orderBooks }),
   setTrades: (trades) => set({ trades }),
   setEscrowProviders: (escrowProviders) => set({ escrowProviders }),
   setEscrowTransactions: (escrowTransactions) => set({ escrowTransactions }),
@@ -777,13 +818,57 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     }
 
     const symbol = params.symbol.trim().toUpperCase();
-    const fee = feeConfig.listingFeeKsh;
+    const fee = Number(feeConfig.listingFeeKsh ?? 0);
+    const totalSupply = Math.floor(Number(params.totalSupply));
+    const initialSupply = Math.floor(Number(params.initialSupply));
+    const initialPrice = Number(params.initialPrice);
 
-    if (account.kshBalance <= 0 || account.kshBalance < fee) {
+    // Rule 3: Prevent fake stock creation with missing/invalid price or liquidity
+    if (!Number.isFinite(totalSupply) || totalSupply <= 0) {
+      pushToast({
+        type: 'error',
+        title: 'Invalid Total Supply',
+        message: 'Total supply must be a positive number of shares.',
+      });
+      return false;
+    }
+    if (!Number.isFinite(initialSupply) || initialSupply <= 0 || !Number.isFinite(initialPrice) || initialPrice <= 0) {
+      pushToast({
+        type: 'error',
+        title: 'Liquidity Backing Required',
+        message: 'Initial supply and initial AMM price must both be greater than zero.',
+      });
+      return false;
+    }
+
+    // Rule 1: Initial Supply <= Total Supply
+    if (initialSupply > totalSupply) {
+      pushToast({
+        type: 'error',
+        title: 'Invalid Supply Allocation',
+        message: 'Initial supply cannot exceed total supply.',
+      });
+      return false;
+    }
+
+    const ammLiquidityAmount = Number(new Decimal(initialSupply).mul(initialPrice).toFixed(2));
+    const creatorReservedSupply = totalSupply - initialSupply;
+    const totalRequiredKsh = Number(new Decimal(ammLiquidityAmount).plus(fee).toFixed(2));
+
+    // Rule 2: Creator must have enough funds for initial AMM liquidity (+ listing fee)
+    if (account.kshBalance <= 0 || account.kshBalance < ammLiquidityAmount) {
+      pushToast({
+        type: 'error',
+        title: 'Insufficient AMM Liquidity Funds',
+        message: 'Insufficient funds. You do not have enough balance to create this initial supply at the selected AMM price.',
+      });
+      return false;
+    }
+    if (account.kshBalance < totalRequiredKsh) {
       pushToast({
         type: 'error',
         title: 'Insufficient KSH Balance',
-        message: `Submitting a share listing requires a KSH ${fee.toLocaleString()} listing fee.`,
+        message: `Required liquidity (KSH ${ammLiquidityAmount.toLocaleString()}) plus listing fee (KSH ${fee.toLocaleString()}) totals KSH ${totalRequiredKsh.toLocaleString()}.`,
       });
       return false;
     }
@@ -821,7 +906,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
 
     const uid = auth.currentUser.uid;
     const now = new Date().toISOString();
-    const newBalance = Number(new Decimal(account.kshBalance).minus(fee).toFixed(2));
+    const newBalance = Number(new Decimal(account.kshBalance).minus(totalRequiredKsh).toFixed(2));
     const newCompany: CompanyStock = {
       symbol,
       name: params.name.trim().slice(0, BLUEPRINT_CONSTRAINTS.COMPANY_NAME_MAX),
@@ -834,10 +919,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       rejectionReason: '',
       reviewedBy: '',
       resubmissionCount: 0,
-      totalSupply: params.initialSupply,
-      circulatingSupply: params.initialSupply,
-      currentPrice: params.initialPrice,
-      prevPrice24h: params.initialPrice,
+      totalSupply,
+      initialSupply,
+      circulatingSupply: initialSupply,
+      creatorReservedSupply,
+      initialPrice,
+      ammLiquidityAmount,
+      currentPrice: initialPrice,
+      prevPrice24h: initialPrice,
       volume24h: 0,
       dividendPoolKsh: 0,
       createdAt: now,
@@ -857,18 +946,19 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      // Allocate only remaining creator reserve shares (Total Supply - Initial Supply) to creator wallet
       if (existingHolding) {
         batch.update(doc(db, 'users', uid, 'holdings', symbol), {
-          quantity: existingHolding.quantity + params.initialSupply,
-          avgCostKsh: params.initialPrice,
+          quantity: Number(new Decimal(existingHolding.quantity).plus(creatorReservedSupply).toFixed(6)),
+          avgCostKsh: initialPrice,
           updatedAt: serverTimestamp(),
         });
       } else {
         batch.set(doc(db, 'users', uid, 'holdings', symbol), {
           symbol,
           ownerUid: uid,
-          quantity: params.initialSupply,
-          avgCostKsh: params.initialPrice,
+          quantity: creatorReservedSupply,
+          avgCostKsh: initialPrice,
           unclaimedDividendsKsh: 0,
           lastDividendClaimAt: Timestamp.now(),
           updatedAt: serverTimestamp(),
@@ -887,14 +977,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     set({ activePage: 'dashboard', editingShareSymbol: null });
     pushToast({
       type: 'info',
-      title: `${symbol} Submitted for Approval`,
-      message: 'Your share is Pending Admin Approval and will remain hidden from public markets until verified.',
+      title: `${symbol} Submitted with AMM Backing`,
+      message: `Locked KSH ${ammLiquidityAmount.toLocaleString()} for ${initialSupply.toLocaleString()} initial AMM shares and allocated ${creatorReservedSupply.toLocaleString()} reserve shares to your wallet. Pending Admin Approval.`,
     });
     return true;
   },
 
   resubmitCompanyStock: async (symbol, params) => {
-    const { companies, isAuthenticated, pushToast } = get();
+    const { account, companies, holdings, isAuthenticated, pushToast } = get();
     if (!isAuthenticated || !auth.currentUser) return false;
     const existing = companies.find((c) => c.symbol === symbol);
     if (!existing || existing.approvalStatus !== 'declined') {
@@ -902,22 +992,90 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       return false;
     }
 
+    const totalSupply = Math.floor(Number(params.totalSupply));
+    const initialSupply = Math.floor(Number(params.initialSupply));
+    const initialPrice = Number(params.initialPrice);
+
+    if (!Number.isFinite(totalSupply) || totalSupply <= 0 || !Number.isFinite(initialSupply) || initialSupply <= 0 || !Number.isFinite(initialPrice) || initialPrice <= 0) {
+      pushToast({
+        type: 'error',
+        title: 'Invalid Supply or Price',
+        message: 'Total supply, initial supply, and initial AMM price must all be greater than zero.',
+      });
+      return false;
+    }
+    if (initialSupply > totalSupply) {
+      pushToast({
+        type: 'error',
+        title: 'Invalid Supply Allocation',
+        message: 'Initial supply cannot exceed total supply.',
+      });
+      return false;
+    }
+
+    const ammLiquidityAmount = Number(new Decimal(initialSupply).mul(initialPrice).toFixed(2));
+    const creatorReservedSupply = totalSupply - initialSupply;
+    const prevLockedLiquidity = Number(existing.ammLiquidityAmount ?? 0);
+    const liquidityDelta = Number(new Decimal(ammLiquidityAmount).minus(prevLockedLiquidity).toFixed(2));
+
+    if (liquidityDelta > 0 && account.kshBalance < liquidityDelta) {
+      pushToast({
+        type: 'error',
+        title: 'Insufficient AMM Liquidity Funds',
+        message: 'Insufficient funds to create this initial supply on the AMM.',
+      });
+      return false;
+    }
+
+    const uid = auth.currentUser.uid;
+    const nextBalance = Number(new Decimal(account.kshBalance).minus(liquidityDelta).toFixed(2));
+    const existingHolding = holdings.find((h) => h.symbol === symbol);
+
     try {
-      await updateDoc(doc(db, 'companies', symbol), {
+      const batch = writeBatch(db);
+      if (liquidityDelta !== 0) {
+        batch.update(doc(db, 'users', uid), {
+          kshBalance: Math.max(0, nextBalance),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.update(doc(db, 'companies', symbol), {
         name: params.name.trim().slice(0, BLUEPRINT_CONSTRAINTS.COMPANY_NAME_MAX),
         registrationNumber: params.registrationNumber.trim().slice(0, BLUEPRINT_CONSTRAINTS.REG_NUMBER_MAX),
         sector: params.sector.trim().slice(0, BLUEPRINT_CONSTRAINTS.SECTOR_MAX),
         description: params.description.trim().slice(0, BLUEPRINT_CONSTRAINTS.DESCRIPTION_MAX),
         logoUrl: params.logoUrl.slice(0, 115000),
-        totalSupply: params.initialSupply,
-        circulatingSupply: params.initialSupply,
-        currentPrice: params.initialPrice,
-        prevPrice24h: params.initialPrice,
+        totalSupply,
+        initialSupply,
+        circulatingSupply: initialSupply,
+        creatorReservedSupply,
+        initialPrice,
+        ammLiquidityAmount,
+        currentPrice: initialPrice,
+        prevPrice24h: initialPrice,
         approvalStatus: 'pending',
         rejectionReason: '',
         resubmissionCount: existing.resubmissionCount + 1,
         updatedAt: serverTimestamp(),
       });
+      if (existingHolding) {
+        batch.update(doc(db, 'users', uid, 'holdings', symbol), {
+          quantity: creatorReservedSupply,
+          avgCostKsh: initialPrice,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, 'users', uid, 'holdings', symbol), {
+          symbol,
+          ownerUid: uid,
+          quantity: creatorReservedSupply,
+          avgCostKsh: initialPrice,
+          unclaimedDividendsKsh: 0,
+          lastDividendClaimAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `companies/${symbol}`);
     }
@@ -926,7 +1084,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     pushToast({
       type: 'success',
       title: `${symbol} Resubmitted`,
-      message: 'Updated details submitted for admin verification.',
+      message: 'Updated supply allocation and AMM backing submitted for admin verification.',
     });
     return true;
   },
@@ -990,10 +1148,24 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
-      batch.update(doc(db, 'companies', symbol), {
+      const isCreatorDeposit = comp.creatorUid === uid && comp.creatorReservedSupply > 0;
+      const companyUpdates: Record<string, unknown> = {
         currentPrice: nextPoolCalc.spotPrice,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (isCreatorDeposit) {
+        const nextCirculating = Math.min(
+          comp.totalSupply,
+          Number(new Decimal(comp.circulatingSupply).plus(shareAmount).toFixed(6)),
+        );
+        const nextReserved = Math.max(
+          0,
+          Number(new Decimal(comp.totalSupply).minus(nextCirculating).toFixed(6)),
+        );
+        companyUpdates.circulatingSupply = nextCirculating;
+        companyUpdates.creatorReservedSupply = nextReserved;
+      }
+      batch.update(doc(db, 'companies', symbol), companyUpdates);
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
@@ -1388,8 +1560,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       const filledNotional = match.totalVolumeKsh;
       const spreadFee = match.totalSpreadFeeKsh;
 
-      const nextKshBal = Number(new Decimal(account.kshBalance).plus(match.takerKshDelta).toFixed(2));
-      if (nextKshBal < -0.01) {
+      const nextKshBal = new Decimal(account.kshBalance).plus(match.takerKshDelta).toDecimalPlaces(8).toNumber();
+      if (nextKshBal < -1e-6) {
         actor.send({ type: 'FAIL', error: 'Settlement would cause negative KSH balance.' });
         actor.send({ type: 'DO_ROLLBACK' });
         syncLifecycle();
@@ -1399,8 +1571,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       const safeKshBal = Math.max(0, nextKshBal);
 
       const prevShares = holding?.quantity ?? 0;
-      const nextShares = Number(new Decimal(prevShares).plus(match.takerShareDelta).toFixed(6));
-      if (nextShares < -0.000001) {
+      const nextShares = new Decimal(prevShares).plus(match.takerShareDelta).toDecimalPlaces(8).toNumber();
+      if (nextShares < -1e-8) {
         actor.send({ type: 'FAIL', error: 'Settlement would cause negative share balance.' });
         actor.send({ type: 'DO_ROLLBACK' });
         syncLifecycle();
@@ -1410,22 +1582,57 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       const safeNextShares = Math.max(0, nextShares);
 
       const avgExecPrice =
-        filledQty > 0 ? Number(new Decimal(filledNotional).div(filledQty).toFixed(4)) : effectiveOrderPrice;
+        filledQty > 0
+          ? new Decimal(filledNotional).div(filledQty).toDecimalPlaces(12).toNumber()
+          : effectiveOrderPrice;
       const prevAvgCost = holding?.avgCostKsh ?? avgExecPrice;
       const nextAvgCost =
         side === 'buy' && filledQty > 0 && safeNextShares > 0
-          ? Number(
-              new Decimal(prevShares)
-                .mul(prevAvgCost)
-                .plus(new Decimal(filledQty).mul(avgExecPrice))
-                .div(safeNextShares)
-                .toFixed(4),
-            )
+          ? new Decimal(prevShares)
+              .mul(prevAvgCost)
+              .plus(new Decimal(filledQty).mul(avgExecPrice))
+              .div(safeNextShares)
+              .toDecimalPlaces(12)
+              .toNumber()
           : prevAvgCost;
+
+      // AMM-CLOB Price Synchronization:
+      // - If AMM liquidity pool mutated directly, adopt pool spot price.
+      // - If trade matched resting CLOB orders only, sync AMM reference price by volume, pressure & liquidity ratio.
+      const ammSync =
+        !match.poolMutation && filledNotional > 0
+          ? computeSyncedAmmPrice({
+              currentAmmPrice: spot.dexReferencePrice,
+              pool,
+              side,
+              executedNotionalKsh: filledNotional,
+              circulatingSupply: company.circulatingSupply,
+            })
+          : null;
 
       const nextMarketPrice = match.poolMutation
         ? match.poolMutation.spotPriceAfter
-        : match.lastTradePrice ?? company.currentPrice;
+        : ammSync
+          ? ammSync.newAmmPrice
+          : match.lastTradePrice ?? company.currentPrice;
+
+      const nextPoolState: LiquidityPool | undefined = match.poolMutation && pool
+        ? {
+            ...pool,
+            shareReserve: match.poolMutation.shareReserve,
+            kshReserve: match.poolMutation.kshReserve,
+            kInvariant: match.poolMutation.kInvariant,
+            feesEarnedTreasuryKsh: match.poolMutation.feesEarnedTreasuryKsh,
+            swapCount: match.poolMutation.swapCount,
+          }
+        : ammSync?.syncedPool && pool
+          ? {
+              ...pool,
+              shareReserve: ammSync.syncedPool.shareReserve,
+              kshReserve: ammSync.syncedPool.kshReserve,
+              kInvariant: ammSync.syncedPool.kInvariant,
+            }
+          : pool;
 
       // 3. SETTLING (BalanceSettlementWorkflow -> atomic Firestore writeBatch)
       actor.send({ type: 'SETTLE' });
@@ -1507,11 +1714,18 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           swapCount: match.poolMutation.swapCount,
           updatedAt: serverTimestamp(),
         });
+      } else if (ammSync?.syncedPool && pool) {
+        batch.update(doc(db, 'pools', symbol), {
+          shareReserve: ammSync.syncedPool.shareReserve,
+          kshReserve: ammSync.syncedPool.kshReserve,
+          kInvariant: ammSync.syncedPool.kInvariant,
+          updatedAt: serverTimestamp(),
+        });
       }
 
       batch.update(doc(db, 'companies', symbol), {
         currentPrice: nextMarketPrice,
-        volume24h: Number((company.volume24h + filledNotional).toFixed(2)),
+        volume24h: Number(new Decimal(company.volume24h).plus(filledNotional).toFixed(8)),
         updatedAt: serverTimestamp(),
       });
 
@@ -1522,6 +1736,29 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
+
+      // Synchronize Order Book snapshot document atomically with trade
+      const makerPreviewMap = new Map(match.updatedCounterOrders.map((m) => [m.id, m]));
+      const nextOrdersPreview = [
+        match.incomingOrder,
+        ...orders.map((o) => makerPreviewMap.get(o.id) ?? o),
+      ];
+      const nextCompanyPreview: CompanyStock = {
+        ...company,
+        currentPrice: nextMarketPrice,
+        volume24h: Number(new Decimal(company.volume24h).plus(filledNotional).toFixed(8)),
+      };
+      const bookSnapshot = buildHybridOrderBook({
+        company: nextCompanyPreview,
+        pool: nextPoolState,
+        orders: nextOrdersPreview,
+        spreadMode: state.spreadMode,
+        spreadFeeRate: spreadRate,
+      });
+      batch.set(doc(db, 'orderBooks', symbol), {
+        ...bookSnapshot.record,
+        updatedAt: serverTimestamp(),
+      });
 
       await batch.commit();
 
@@ -1558,29 +1795,17 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           : c,
       );
 
-      const updatedPools =
-        match.poolMutation && pool
-          ? pools.map((p) =>
-              p.symbol === symbol
-                ? {
-                    ...p,
-                    shareReserve: match.poolMutation!.shareReserve,
-                    kshReserve: match.poolMutation!.kshReserve,
-                    kInvariant: match.poolMutation!.kInvariant,
-                    feesEarnedTreasuryKsh: match.poolMutation!.feesEarnedTreasuryKsh,
-                    swapCount: match.poolMutation!.swapCount,
-                    updatedAt: nowIso,
-                  }
-                : p,
-            )
-          : pools;
+      const updatedPools = nextPoolState && pool
+        ? pools.map((p) => (p.symbol === symbol ? { ...nextPoolState, updatedAt: nowIso } : p))
+        : pools;
 
-      const makerMap = new Map(match.updatedCounterOrders.map((m) => [m.id, m]));
-      const updatedOrders = [
-        match.incomingOrder,
-        ...orders.map((o) => makerMap.get(o.id) ?? o),
-      ];
+      const updatedOrders = nextOrdersPreview;
       const updatedTrades = [...match.executedTrades, ...state.trades].slice(0, 100);
+      const nextBookRecord: OrderBookRecord = { ...bookSnapshot.record, updatedAt: nowIso };
+      const updatedOrderBooks = [
+        nextBookRecord,
+        ...state.orderBooks.filter((b) => b.stockId !== symbol),
+      ];
 
       set({
         account: updatedAccount,
@@ -1588,9 +1813,23 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         companies: updatedCompanies,
         pools: updatedPools,
         orders: updatedOrders,
+        orderBooks: updatedOrderBooks,
         trades: updatedTrades,
         marketStatus: 'Live',
       });
+
+      tradingEventBus.publish(
+        'ORDERBOOK_UPDATE',
+        symbol,
+        `Order book synced @ AMM ${nextMarketPrice}`,
+        {
+          symbol,
+          ammPrice: nextMarketPrice,
+          spreadStepPct: bookSnapshot.spreadStepPct,
+          bestBid: bookSnapshot.bestBid,
+          bestAsk: bookSnapshot.bestAsk,
+        },
+      );
 
       actor.send({ type: 'MARK_BALANCE_UPDATED' });
       syncLifecycle();
@@ -1831,18 +2070,23 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   },
 
   cancelClobOrder: async (orderId) => {
-    const { account, orders, holdings, isAuthenticated, pushToast } = get();
+    const { account, orders, holdings, companies, pools, orderBooks, spreadMode, isAuthenticated, pushToast } = get();
     if (!isAuthenticated || !auth.currentUser) return false;
     const order = orders.find((o) => o.id === orderId);
     if (!order || order.status === 'Settled' || order.status === 'Cancelled') return false;
 
     const uid = auth.currentUser.uid;
-    const remainingQty = Math.max(0, order.quantity - order.filledQuantity);
-    const refundKsh = order.side === 'buy' ? Number((remainingQty * order.price).toFixed(2)) : 0;
+    const remainingQty = Math.max(0, new Decimal(order.quantity).minus(order.filledQuantity).toDecimalPlaces(8).toNumber());
+    const refundKsh = order.side === 'buy'
+      ? new Decimal(remainingQty).mul(order.price).toDecimalPlaces(8).toNumber()
+      : 0;
     const refundShares = order.side === 'sell' ? remainingQty : 0;
-    const nextKsh = Number((account.kshBalance + refundKsh).toFixed(2));
+    const nextKsh = new Decimal(account.kshBalance).plus(refundKsh).toDecimalPlaces(8).toNumber();
     const holding = holdings.find((h) => h.symbol === order.symbol);
-    const nextShares = Number(((holding?.quantity ?? 0) + refundShares).toFixed(6));
+    const nextShares = new Decimal(holding?.quantity ?? 0).plus(refundShares).toDecimalPlaces(8).toNumber();
+    const nextOrders = orders.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled' as const } : o));
+    const company = companies.find((c) => c.symbol === order.symbol && c.approvalStatus === 'approved');
+    const pool = pools.find((p) => p.symbol === order.symbol);
 
     try {
       const batch = writeBatch(db);
@@ -1873,6 +2117,20 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           });
         }
       }
+      let nextBookRecord: OrderBookRecord | null = null;
+      if (company) {
+        const bookSnap = buildHybridOrderBook({
+          company,
+          pool,
+          orders: nextOrders,
+          spreadMode,
+        });
+        nextBookRecord = { ...bookSnap.record, updatedAt: new Date().toISOString() };
+        batch.set(doc(db, 'orderBooks', order.symbol), {
+          ...bookSnap.record,
+          updatedAt: serverTimestamp(),
+        });
+      }
       await batch.commit();
 
       const nowIso = new Date().toISOString();
@@ -1895,7 +2153,10 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
                   },
                 ]
             : holdings,
-        orders: orders.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled', updatedAt: nowIso } : o)),
+        orders: nextOrders.map((o) => (o.id === orderId ? { ...o, updatedAt: nowIso } : o)),
+        orderBooks: nextBookRecord
+          ? [nextBookRecord, ...orderBooks.filter((b) => b.stockId !== order.symbol)]
+          : orderBooks,
       });
 
       tradingEventBus.publish(
@@ -1905,9 +2166,15 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         { orderId, symbol: order.symbol, refundKsh, refundShares },
       );
       tradingEventBus.publish(
+        'ORDERBOOK_UPDATE',
+        order.symbol,
+        `Order book updated after cancel ${orderId}`,
+        { symbol: order.symbol, orderId },
+      );
+      tradingEventBus.publish(
         'wallet.updated',
         order.symbol,
-        `Cancelled ${orderId}; released ${refundKsh > 0 ? `KSH ${refundKsh.toFixed(2)}` : `${refundShares} ${order.symbol}`}`,
+        `Cancelled ${orderId}; released ${refundKsh > 0 ? `KSH ${refundKsh}` : `${refundShares} ${order.symbol}`}`,
         { orderId, refundKsh, refundShares },
       );
       set({ tradingFeed: tradingEventBus.getRecentEvents() });
@@ -2245,11 +2512,34 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       totalSupply,
       Math.max(0, Number(existingData.circulatingSupply ?? comp.circulatingSupply ?? totalSupply) || 0),
     );
+    const initialSupply = Math.min(
+      totalSupply,
+      Math.max(1, Number(existingData.initialSupply ?? comp.initialSupply ?? circulatingSupply) || circulatingSupply || totalSupply),
+    );
+    const creatorReservedSupply = Math.min(
+      totalSupply,
+      Math.max(0, Number(existingData.creatorReservedSupply ?? comp.creatorReservedSupply ?? totalSupply - circulatingSupply) || 0),
+    );
     const currentPrice = Math.max(0.01, Number(existingData.currentPrice ?? comp.currentPrice ?? 1) || 1);
+    const initialPrice = Math.max(0.01, Number(existingData.initialPrice ?? comp.initialPrice ?? currentPrice) || currentPrice);
+    const ammLiquidityAmount = Math.max(
+      0,
+      Number(existingData.ammLiquidityAmount ?? comp.ammLiquidityAmount ?? 0) || 0,
+    );
     const prevPrice24h = Math.max(0.01, Number(existingData.prevPrice24h ?? currentPrice) || currentPrice);
     const volume24h = Math.max(0, Number(existingData.volume24h ?? comp.volume24h ?? 0) || 0);
     const dividendPoolKsh = Math.max(0, Number(existingData.dividendPoolKsh ?? comp.dividendPoolKsh ?? 0) || 0);
     const resubmissionCount = Math.max(0, Number(existingData.resubmissionCount ?? comp.resubmissionCount ?? 0) || 0);
+
+    let shouldInitAmmPool = false;
+    if (decision === 'approved' && initialSupply > 0 && ammLiquidityAmount > 0) {
+      try {
+        const poolSnap = await getDoc(doc(db, 'pools', symbol));
+        shouldInitAmmPool = !poolSnap.exists();
+      } catch {
+        shouldInitAmmPool = false;
+      }
+    }
 
     const notifId = `ntf-${uuidv4().slice(0, 12)}`;
     const notifType = decision === 'approved' ? 'share_approved' : 'share_declined';
@@ -2262,7 +2552,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     ).slice(0, 120);
     const notifMsg = (
       decision === 'approved'
-        ? `${safeName} (${symbol}) passed compliance verification and is now live on Markets, Spot Terminal, and DEX Swap.`
+        ? `${safeName} (${symbol}) passed compliance verification and is now live on Markets, Spot Terminal, and DEX Swap.${shouldInitAmmPool ? ` Initial AMM pool funded with ${initialSupply.toLocaleString()} ${symbol} + KSH ${ammLiquidityAmount.toLocaleString()}.` : ''}`
         : `Reason: ${reason.trim()}. You may edit and resubmit ${symbol} from your Dashboard.`
     ).slice(0, 600);
 
@@ -2281,14 +2571,37 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         reviewedBy: auth.currentUser.uid,
         resubmissionCount,
         totalSupply,
+        initialSupply,
         circulatingSupply,
-        currentPrice,
+        creatorReservedSupply,
+        initialPrice,
+        ammLiquidityAmount,
+        currentPrice: shouldInitAmmPool
+          ? Number(new Decimal(ammLiquidityAmount).div(initialSupply).toFixed(4))
+          : currentPrice,
         prevPrice24h,
         volume24h,
         dividendPoolKsh,
         createdAt: existingData.createdAt instanceof Timestamp ? existingData.createdAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (shouldInitAmmPool) {
+        const kInvariant = Number(new Decimal(initialSupply).mul(ammLiquidityAmount).toFixed(4));
+        batch.set(doc(db, 'pools', symbol), {
+          symbol,
+          creatorUid: safeCreatorUid,
+          shareReserve: initialSupply,
+          kshReserve: ammLiquidityAmount,
+          kInvariant,
+          totalLiquidityAddedKsh: Number(new Decimal(ammLiquidityAmount).mul(2).toFixed(2)),
+          feesEarnedTreasuryKsh: 0,
+          feesEarnedShareholdersKsh: 0,
+          swapCount: 0,
+          locked: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       batch.set(doc(db, 'notifications', notifId), {
         id: notifId,
         userUid: safeCreatorUid,
@@ -2306,7 +2619,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         'share',
         symbol,
         decision === 'approved'
-          ? `Approved ${safeName} (${symbol}, Reg ${safeReg})`
+          ? `Approved ${safeName} (${symbol}, Reg ${safeReg})${shouldInitAmmPool ? ` · Seeded AMM pool (${initialSupply.toLocaleString()} shares / KSH ${ammLiquidityAmount.toLocaleString()})` : ''}`
           : `Set ${symbol} to ${decision}. Reason: ${reason.trim()}`,
       );
       await batch.commit();

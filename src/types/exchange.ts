@@ -26,6 +26,8 @@ export type DisputeStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 
 export type Timeframe = '1s' | '1m' | '5m' | '15m' | '1h' | '1D';
 
+export type PrecisionMode = 'auto' | 2 | 4 | 6 | 8 | 'full';
+
 export type NavPage =
   | 'dashboard'
   | 'markets'
@@ -74,11 +76,16 @@ export interface CompanyStock {
   reviewedBy: string;
   resubmissionCount: number;
   totalSupply: number;
+  initialSupply: number;
   circulatingSupply: number;
+  creatorReservedSupply: number;
+  initialPrice: number;
+  ammLiquidityAmount: number;
   currentPrice: number;
   prevPrice24h: number;
   volume24h: number;
   dividendPoolKsh: number;
+  maxPrecision?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -124,6 +131,40 @@ export interface TradeExecution {
   totalKsh: number;
   feeKsh: number;
   createdAt: string;
+}
+
+export type SpreadConfigMode = 'auto' | 0.001 | 0.002 | 0.003 | 0.005;
+
+export interface HybridOrderBookLevel {
+  tierIndex: number; // 1..5
+  offsetPct: number; // e.g. 0.001 for 0.10%
+  price: number;
+  quantity: number; // total available (clobQty + ammQty)
+  clobQty: number;
+  ammQty: number;
+  totalKsh: number;
+  orderCount: number;
+  cumulativeQty: number;
+  source: 'AMM' | 'CLOB' | 'HYBRID';
+}
+
+export interface OrderBookRecord {
+  stockId: string;
+  ammPrice: number;
+  spreadStepPct: number;
+  bidLevels: Array<{
+    price: number;
+    amount: number;
+    totalKsh: number;
+    source: 'AMM' | 'CLOB' | 'HYBRID';
+  }>;
+  askLevels: Array<{
+    price: number;
+    amount: number;
+    totalKsh: number;
+    source: 'AMM' | 'CLOB' | 'HYBRID';
+  }>;
+  updatedAt: string;
 }
 
 export interface EscrowProvider {
@@ -323,6 +364,7 @@ export type TradingBusTopic =
   | 'ASK_INCREASE'
   | 'LARGE_ORDER_FILLED'
   | 'PRICE_IMPACT'
+  | 'ORDERBOOK_UPDATE'
   | 'wallet.transfer.created'
   | 'wallet.sender.debited'
   | 'wallet.receiver.credited'

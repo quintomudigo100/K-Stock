@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Decimal from 'decimal.js';
 import { AnimatePresence, motion } from 'framer-motion';
 import gsap from 'gsap';
 import {
   Activity,
+  AlertTriangle,
   CandlestickChart,
   CheckCircle2,
   SlidersHorizontal,
@@ -12,17 +14,28 @@ import {
 } from 'lucide-react';
 import { AudioEffectsSettingsModal } from '../components/AudioEffectsSettingsModal';
 import { CompanyAvatar } from '../components/CompanyAvatar';
+import { HybridOrderBook } from '../components/HybridOrderBook';
 import { TradingChartPanel } from '../components/TradingChartPanel';
 import { TradingParticlesLayer } from '../components/TradingParticlesLayer';
 import { TradingWebGLLayer } from '../components/TradingWebGLLayer';
 import { getSpotPricingFromDex } from '../engines/clobEngine';
-import { buildIndexedOrderbook } from '../engines/orderbookSync';
+import { buildHybridOrderBook } from '../engines/hybridOrderbookEngine';
 import { tradingAudioEngine } from '../engines/tradingAudioEngine';
 import { tradingEventBus } from '../engines/tradingEventBus';
 import { tradingWorkerClient } from '../engines/tradingWorkerClient';
 import { useExchangeStore } from '../store/useExchangeStore';
 import { BLUEPRINT_CONSTRAINTS, type OrderSide, type OrderType } from '../types/exchange';
-import { formatCompactKsh, formatKsh, formatPct } from '../utils/formatters';
+import {
+  detectAssetMaxPrecision,
+  formatCompactKsh,
+  formatPct,
+  formatPrecisionInputString,
+  formatPrecisionKsh,
+  formatPrecisionPrice,
+  formatPrecisionQty,
+  PRECISION_OPTIONS,
+  resolvePrecisionConfig,
+} from '../utils/formatters';
 import {
   computeTradingFrame,
   type WorkerComputeResult,
@@ -38,12 +51,16 @@ export function SpotTradePage() {
     trades,
     selectedSymbol,
     timeframe,
+    pricePrecision,
+    spreadMode,
     activeTradeLock,
     lastTradeLifecycle,
     tradingFeed,
     setSelectedSymbol,
     setActivePage,
     setTimeframe,
+    setPricePrecision,
+    setSpreadMode,
     placeClobOrder,
     cancelClobOrder,
   } = useExchangeStore();
@@ -75,17 +92,63 @@ export function SpotTradePage() {
     [company, activePool],
   );
 
-  const indexedBook = useMemo(
-    () => (company ? buildIndexedOrderbook(company.symbol, orders) : null),
-    [company, orders],
+  const hybridBook = useMemo(
+    () =>
+      company
+        ? buildHybridOrderBook({
+            company,
+            pool: activePool,
+            orders,
+            spreadMode,
+          })
+        : null,
+    [company, activePool, orders, spreadMode],
+  );
+
+  const referencePrices = useMemo(() => {
+    const vals: number[] = [];
+    if (company) {
+      vals.push(company.currentPrice, company.prevPrice24h);
+    }
+    if (spotPricing) {
+      vals.push(spotPricing.dexReferencePrice, spotPricing.buyPrice, spotPricing.sellPrice);
+    }
+    if (company) {
+      for (let i = 0; i < orders.length && i < 40; i++) {
+        if (orders[i].symbol === company.symbol) vals.push(orders[i].price);
+      }
+      for (let i = 0; i < trades.length && i < 40; i++) {
+        if (trades[i].symbol === company.symbol) vals.push(trades[i].price);
+      }
+    }
+    return vals.filter((v) => Number.isFinite(v) && v > 0);
+  }, [company, spotPricing, orders, trades]);
+
+  const assetMaxPrecision = useMemo(
+    () => detectAssetMaxPrecision(referencePrices, company?.maxPrecision),
+    [referencePrices, company?.maxPrecision],
+  );
+
+  const precisionCfg = useMemo(
+    () => resolvePrecisionConfig(pricePrecision, referencePrices, assetMaxPrecision),
+    [pricePrecision, referencePrices, assetMaxPrecision],
   );
 
   const [side, setSide] = useState<OrderSide>('buy');
   const [orderType, setOrderType] = useState<OrderType>('market');
   const [limitPrice, setLimitPrice] = useState<string>(
-    company ? company.currentPrice.toFixed(2) : '25.00',
+    company
+      ? formatPrecisionInputString(company.currentPrice, pricePrecision, referencePrices, assetMaxPrecision)
+      : '25.00',
   );
   const [quantity, setQuantity] = useState<string>('100');
+  const [totalInput, setTotalInput] = useState<string>('');
+  const [selectedBookTier, setSelectedBookTier] = useState<{
+    price: number;
+    side: OrderSide;
+    suggestedAmount: number;
+    source: 'AMM' | 'CLOB' | 'HYBRID';
+  } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [fxModalOpen, setFxModalOpen] = useState(false);
   const [mobilePanel, setMobilePanel] = useState<'terminal' | 'book'>('terminal');
@@ -105,6 +168,7 @@ export function SpotTradePage() {
   const bookContainerRef = useRef<HTMLDivElement | null>(null);
   const imbalanceBarRef = useRef<HTMLDivElement | null>(null);
   const bannerRef = useRef<HTMLDivElement | null>(null);
+  const amountInputRef = useRef<HTMLInputElement | null>(null);
 
   const [animatedKsh, setAnimatedKsh] = useState(account.kshBalance);
   const [animatedPortfolioKsh, setAnimatedPortfolioKsh] = useState(0);
@@ -120,8 +184,19 @@ export function SpotTradePage() {
   }, []);
 
   useEffect(() => {
+    setSelectedBookTier(null);
     if (spotPricing) {
-      setLimitPrice((side === 'buy' ? spotPricing.buyPrice : spotPricing.sellPrice).toFixed(2));
+      const nextPx = side === 'buy' ? spotPricing.buyPrice : spotPricing.sellPrice;
+      setLimitPrice(
+        formatPrecisionInputString(nextPx, pricePrecision, referencePrices, assetMaxPrecision),
+      );
+      const q = Number(quantity);
+      if (Number.isFinite(q) && q > 0 && nextPx > 0) {
+        const nextTotal = new Decimal(q).mul(nextPx).toDecimalPlaces(8).toNumber();
+        setTotalInput(
+          formatPrecisionInputString(nextTotal, pricePrecision, referencePrices, assetMaxPrecision),
+        );
+      }
     }
   }, [company?.symbol]);
 
@@ -320,8 +395,8 @@ export function SpotTradePage() {
           { y: 0, opacity: 1, duration: 0.25, ease: 'power2.out' },
         );
       }
-      if (imbalanceBarRef.current && frame) {
-        const buyRatio = Math.min(0.95, Math.max(0.05, (frame.orderBook.imbalanceRatio + 1) / 2));
+      if (imbalanceBarRef.current && hybridBook) {
+        const buyRatio = Math.min(0.95, Math.max(0.05, hybridBook.buyPressurePct / 100));
         gsap.to(imbalanceBarRef.current, {
           scaleX: buyRatio,
           duration: 0.35,
@@ -332,7 +407,7 @@ export function SpotTradePage() {
     }, terminalRootRef);
 
     return () => ctx.revert();
-  }, [company?.currentPrice, frame?.orderBook.imbalanceRatio]);
+  }, [company?.currentPrice, hybridBook?.buyPressurePct]);
 
   // GSAP timeline for confirmed trade banner & orderbook depth pulse
   useEffect(() => {
@@ -392,7 +467,7 @@ export function SpotTradePage() {
     );
   }
 
-  const { orderBook: book, analytics, portfolio, fxParams } = frame;
+  const { analytics, portfolio, fxParams } = frame;
   const changePct =
     company.prevPrice24h > 0
       ? ((company.currentPrice - company.prevPrice24h) / company.prevPrice24h) * 100
@@ -401,27 +476,123 @@ export function SpotTradePage() {
   const marketExecPrice = side === 'buy' ? spotPricing.buyPrice : spotPricing.sellPrice;
   const parsedPrice = orderType === 'market' ? marketExecPrice : Number(limitPrice) || 0;
   const parsedQty = Number(quantity) || 0;
-  const estTotalKsh = parsedPrice * parsedQty;
-  const estSpreadRevenueKsh =
-    parsedQty * spotPricing.dexReferencePrice * BLUEPRINT_CONSTRAINTS.CLOB_SPREAD_FEE_RATE;
+  const orderNotionalDec =
+    parsedPrice > 0 && parsedQty > 0 ? new Decimal(parsedPrice).mul(parsedQty) : new Decimal(0);
+  const orderNotionalKsh = orderNotionalDec.toDecimalPlaces(8).toNumber();
+  const estBaseCostDec =
+    parsedQty > 0
+      ? orderType === 'market'
+        ? new Decimal(spotPricing.dexReferencePrice).mul(parsedQty)
+        : orderNotionalDec
+      : new Decimal(0);
+  const estSpreadRevenueKsh = estBaseCostDec
+    .mul(BLUEPRINT_CONSTRAINTS.CLOB_SPREAD_FEE_RATE)
+    .toDecimalPlaces(8)
+    .toNumber();
+  const estFinalAmountKsh =
+    orderType === 'market'
+      ? orderNotionalKsh
+      : side === 'buy'
+        ? orderNotionalKsh
+        : Decimal.max(0, orderNotionalDec.minus(estSpreadRevenueKsh)).toDecimalPlaces(8).toNumber();
+  const heldShares = userHolding?.quantity ?? 0;
+  const exceedsBalance =
+    parsedQty > 0 &&
+    parsedPrice > 0 &&
+    (side === 'buy'
+      ? orderNotionalKsh > account.kshBalance + 1e-9
+      : parsedQty > heldShares + 1e-9);
+  const lastTradedPrice = symbolTrades[0]?.price ?? null;
   const limitCrossesSpot =
     orderType === 'limit' &&
     ((side === 'buy' && parsedPrice >= spotPricing.buyPrice) ||
       (side === 'sell' && parsedPrice <= spotPricing.sellPrice));
 
+  const syncTotalFromAmountAndPrice = (qtyStr: string, priceVal: number) => {
+    const q = Number(qtyStr);
+    if (Number.isFinite(q) && q > 0 && Number.isFinite(priceVal) && priceVal > 0) {
+      const nextTotal = new Decimal(q).mul(priceVal).toDecimalPlaces(8).toNumber();
+      setTotalInput(
+        formatPrecisionInputString(nextTotal, pricePrecision, referencePrices, assetMaxPrecision),
+      );
+    } else if (qtyStr === '') {
+      setTotalInput('');
+    }
+  };
+
+  const handleAmountChange = (val: string) => {
+    setQuantity(val);
+    syncTotalFromAmountAndPrice(val, parsedPrice);
+  };
+
+  const handleTotalChange = (val: string) => {
+    setTotalInput(val);
+    const total = Number(val);
+    if (Number.isFinite(total) && total > 0 && parsedPrice > 0) {
+      const nextQty = new Decimal(total).div(parsedPrice).toDecimalPlaces(8).toNumber();
+      setQuantity(String(nextQty));
+    } else if (val === '') {
+      setQuantity('');
+    }
+  };
+
+  const handleLimitPriceChange = (val: string) => {
+    setLimitPrice(val);
+    setSelectedBookTier(null);
+    const px = Number(val);
+    if (Number.isFinite(px) && px > 0) {
+      syncTotalFromAmountAndPrice(quantity, px);
+    }
+  };
+
+  const handleSelectBookLevel = (level: {
+    side: OrderSide;
+    price: number;
+    suggestedAmount: number;
+    source: 'AMM' | 'CLOB' | 'HYBRID';
+  }) => {
+    void tradingAudioEngine.unlockAudioContext();
+    setOrderType('limit');
+    setSide(level.side);
+    setSelectedBookTier(level);
+    setLimitPrice(
+      formatPrecisionInputString(level.price, pricePrecision, referencePrices, assetMaxPrecision),
+    );
+    const suggestedQty = new Decimal(level.suggestedAmount).toDecimalPlaces(8).toNumber();
+    const suggestedStr = formatPrecisionInputString(
+      suggestedQty,
+      pricePrecision,
+      referencePrices,
+      assetMaxPrecision,
+    );
+    setQuantity(suggestedStr);
+    const totalKsh = new Decimal(suggestedQty).mul(level.price).toDecimalPlaces(8).toNumber();
+    setTotalInput(
+      formatPrecisionInputString(totalKsh, pricePrecision, referencePrices, assetMaxPrecision),
+    );
+    setMobilePanel('terminal');
+    requestAnimationFrame(() => {
+      amountInputRef.current?.focus();
+      amountInputRef.current?.select();
+    });
+  };
+
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     void tradingAudioEngine.unlockAudioContext();
-    if (submitting || activeTradeLock || parsedQty <= 0 || parsedPrice <= 0) return;
+    if (submitting || activeTradeLock || parsedQty <= 0 || parsedPrice <= 0 || exceedsBalance) return;
     setSubmitting(true);
     try {
-      await placeClobOrder({
+      const ok = await placeClobOrder({
         symbol: company.symbol,
         side,
         orderType,
         price: parsedPrice,
         quantity: parsedQty,
       });
+      if (ok) {
+        setSelectedBookTier(null);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -431,12 +602,24 @@ export function SpotTradePage() {
     void tradingAudioEngine.unlockAudioContext();
     if (side === 'buy') {
       if (parsedPrice <= 0 || account.kshBalance <= 0) return;
-      const maxShares = Math.floor((account.kshBalance * fraction) / parsedPrice);
-      setQuantity(String(Math.max(1, maxShares)));
+      const maxShares = new Decimal(account.kshBalance).mul(fraction).div(parsedPrice);
+      const nextQty = maxShares.gte(1)
+        ? maxShares.floor().toNumber()
+        : maxShares.toDecimalPlaces(8, Decimal.ROUND_DOWN).toNumber();
+      if (nextQty <= 0) return;
+      const qtyStr = String(nextQty);
+      setQuantity(qtyStr);
+      syncTotalFromAmountAndPrice(qtyStr, parsedPrice);
     } else {
-      const held = userHolding?.quantity ?? 0;
-      if (held <= 0) return;
-      setQuantity(String(Math.max(1, Math.floor(held * fraction))));
+      if (heldShares <= 0) return;
+      const scaled = new Decimal(heldShares).mul(fraction);
+      const nextQty = scaled.gte(1)
+        ? scaled.floor().toNumber()
+        : scaled.toDecimalPlaces(8, Decimal.ROUND_DOWN).toNumber();
+      if (nextQty <= 0) return;
+      const qtyStr = String(nextQty);
+      setQuantity(qtyStr);
+      syncTotalFromAmountAndPrice(qtyStr, parsedPrice);
     }
   };
 
@@ -472,87 +655,147 @@ export function SpotTradePage() {
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="bg-[#11161F]/95 border border-[#1E2633] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-4"
+            className="bg-[#11161F]/95 border border-[#1E2633] rounded-lg px-4 py-3 space-y-2.5"
           >
-            <div className="flex items-center gap-3">
-              <CompanyAvatar symbol={company.symbol} name={company.name} logoUrl={company.logoUrl} />
-              <div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={company.symbol}
-                    onChange={(e) => {
-                      const next = approvedCompanies.find((c) => c.symbol === e.target.value);
-                      setSelectedSymbol(e.target.value);
-                      if (next) setLimitPrice(next.currentPrice.toFixed(2));
-                    }}
-                    className="bg-[#0B0F15] border border-[#232B38] text-white font-mono font-bold text-sm px-2.5 py-1 rounded focus:outline-none focus:border-amber-500"
-                  >
-                    {approvedCompanies.map((c) => (
-                      <option key={c.symbol} value={c.symbol}>
-                        {c.symbol}/KSH — {c.name}
-                      </option>
-                    ))}
-                  </select>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <CompanyAvatar symbol={company.symbol} name={company.name} logoUrl={company.logoUrl} />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={company.symbol}
+                      onChange={(e) => {
+                        const next = approvedCompanies.find((c) => c.symbol === e.target.value);
+                        setSelectedSymbol(e.target.value);
+                        if (next) {
+                          setLimitPrice(
+                            formatPrecisionInputString(
+                              next.currentPrice,
+                              pricePrecision,
+                              [next.currentPrice, next.prevPrice24h],
+                              next.maxPrecision ?? 12,
+                            ),
+                          );
+                        }
+                      }}
+                      className="bg-[#0B0F15] border border-[#232B38] text-white font-mono font-bold text-sm px-2.5 py-1 rounded focus:outline-none focus:border-amber-500"
+                    >
+                      {approvedCompanies.map((c) => (
+                        <option key={c.symbol} value={c.symbol}>
+                          {c.symbol}/KSH — {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    {company.sector} · {company.registrationNumber}
+                  </div>
                 </div>
-                <div className="text-xs text-slate-400 mt-0.5">
-                  {company.sector} · {company.registrationNumber}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 text-xs font-mono tabular-nums">
+                <div ref={priceCardRef}>
+                  <div className="text-slate-500">DEX Reference</div>
+                  <div className="text-base font-bold text-white">
+                    {formatPrecisionKsh(
+                      animatedPrice || spotPricing.dexReferencePrice,
+                      pricePrecision,
+                      referencePrices,
+                      assetMaxPrecision,
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Buy (+0.1%)</div>
+                  <div className="text-emerald-400 font-semibold">
+                    {formatPrecisionKsh(spotPricing.buyPrice, pricePrecision, referencePrices, assetMaxPrecision)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Sell (-0.1%)</div>
+                  <div className="text-rose-400 font-semibold">
+                    {formatPrecisionKsh(spotPricing.sellPrice, pricePrecision, referencePrices, assetMaxPrecision)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">24h Change</div>
+                  <div className={changePct >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                    {formatPct(changePct)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">24h Volume</div>
+                  <div className="text-slate-200">{formatCompactKsh(company.volume24h)}</div>
+                </div>
+
+                {/* Audio & Visual FX Quick Controls */}
+                <div className="flex items-center gap-1.5 font-sans pl-2 border-l border-[#1E2633]">
+                  <button
+                    type="button"
+                    onClick={toggleSoundQuick}
+                    title={audioSettings.soundEnabled ? 'Mute Trading Audio' : 'Enable Trading Audio'}
+                    className={`p-2 rounded border transition-colors ${
+                      audioSettings.soundEnabled
+                        ? 'bg-[#0B0F15] border-[#232B38] text-emerald-400 hover:bg-[#161D27]'
+                        : 'bg-[#0B0F15] border-[#232B38] text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    {audioSettings.soundEnabled ? (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void tradingAudioEngine.unlockAudioContext();
+                      setFxModalOpen(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded border border-[#232B38] bg-[#0B0F15] hover:bg-[#161D27] text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Audio & FX</span>
+                  </button>
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-5 text-xs font-mono tabular-nums">
-              <div ref={priceCardRef}>
-                <div className="text-slate-500">DEX Reference</div>
-                <div className="text-base font-bold text-white">{formatKsh(animatedPrice || spotPricing.dexReferencePrice)}</div>
+            {/* Display Precision Selector Bar */}
+            <div className="pt-2 border-t border-[#1E2633]/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-slate-400 font-medium mr-1">Precision:</span>
+                {PRECISION_OPTIONS.map((opt) => {
+                  const active = pricePrecision === opt.value;
+                  return (
+                    <button
+                      key={String(opt.value)}
+                      type="button"
+                      title={opt.label}
+                      onClick={() => {
+                        setPricePrecision(opt.value);
+                        if (orderType === 'limit' && spotPricing) {
+                          const targetPx = Number(limitPrice);
+                          if (Number.isFinite(targetPx) && targetPx > 0) {
+                            setLimitPrice(
+                              formatPrecisionInputString(targetPx, opt.value, referencePrices, assetMaxPrecision),
+                            );
+                          }
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded border font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-amber-500/20 border-amber-500/50 text-amber-300 font-semibold'
+                          : 'bg-[#0B0F15] border-[#232B38] text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
-              <div>
-                <div className="text-slate-500">Buy (+0.1%)</div>
-                <div className="text-emerald-400 font-semibold">{formatKsh(spotPricing.buyPrice)}</div>
-              </div>
-              <div>
-                <div className="text-slate-500">Sell (-0.1%)</div>
-                <div className="text-rose-400 font-semibold">{formatKsh(spotPricing.sellPrice)}</div>
-              </div>
-              <div>
-                <div className="text-slate-500">24h Change</div>
-                <div className={changePct >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                  {formatPct(changePct)}
-                </div>
-              </div>
-              <div>
-                <div className="text-slate-500">24h Volume</div>
-                <div className="text-slate-200">{formatCompactKsh(company.volume24h)}</div>
-              </div>
-
-              {/* Audio & Visual FX Quick Controls */}
-              <div className="flex items-center gap-1.5 font-sans pl-2 border-l border-[#1E2633]">
-                <button
-                  type="button"
-                  onClick={toggleSoundQuick}
-                  title={audioSettings.soundEnabled ? 'Mute Trading Audio' : 'Enable Trading Audio'}
-                  className={`p-2 rounded border transition-colors ${
-                    audioSettings.soundEnabled
-                      ? 'bg-[#0B0F15] border-[#232B38] text-emerald-400 hover:bg-[#161D27]'
-                      : 'bg-[#0B0F15] border-[#232B38] text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  {audioSettings.soundEnabled ? (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <VolumeX className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void tradingAudioEngine.unlockAudioContext();
-                    setFxModalOpen(true);
-                  }}
-                  className="px-2.5 py-1.5 rounded border border-[#232B38] bg-[#0B0F15] hover:bg-[#161D27] text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Audio & FX</span>
-                </button>
+              <div className="text-[11px] font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                Display: {pricePrecision === 'full' ? `Full (up to 12 dp)` : `${precisionCfg.resolvedDecimals} dp`} · Full internal accuracy preserved
               </div>
             </div>
           </motion.div>
@@ -623,6 +866,8 @@ export function SpotTradePage() {
                 onTimeframeChange={setTimeframe}
                 trades={trades}
                 orders={orders}
+                pricePrecision={pricePrecision}
+                assetMaxPrecision={assetMaxPrecision}
               />
 
               {/* Bottom Panel: Buy/Sell Order Entry + Open Orders */}
@@ -643,6 +888,7 @@ export function SpotTradePage() {
                             onClick={() => {
                               void tradingAudioEngine.unlockAudioContext();
                               setSide(tabSide);
+                              setTotalInput('');
                             }}
                             className={`relative px-4 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
                               active
@@ -676,7 +922,11 @@ export function SpotTradePage() {
                           <button
                             key={ot}
                             type="button"
-                            onClick={() => setOrderType(ot)}
+                            onClick={() => {
+                              setOrderType(ot);
+                              setTotalInput('');
+                              if (ot === 'market') setSelectedBookTier(null);
+                            }}
                             className={`relative px-2.5 py-1 rounded uppercase font-mono transition-colors whitespace-nowrap ${
                               active ? 'text-amber-300' : 'text-slate-500 hover:text-slate-300'
                             }`}
@@ -703,22 +953,63 @@ export function SpotTradePage() {
                     <div>
                       <div className="text-[11px] text-slate-500">Spot KSH</div>
                       <div className="text-slate-100 font-semibold truncate">
-                        {formatKsh(animatedKsh)}
+                        {formatPrecisionKsh(animatedKsh, pricePrecision, referencePrices, assetMaxPrecision)}
                       </div>
                     </div>
                     <div className="text-center">
                       <div className="text-[11px] text-slate-500">{company.symbol} Held</div>
                       <div className="text-slate-100 font-semibold truncate">
-                        {(userHolding?.quantity ?? 0).toLocaleString()}
+                        {formatPrecisionQty(userHolding?.quantity ?? 0, pricePrecision, assetMaxPrecision)}
                       </div>
                     </div>
                     <div className="text-right">
                       <div className="text-[11px] text-slate-500">Total Equity</div>
                       <div className="text-emerald-400 font-semibold truncate">
-                        {formatCompactKsh(animatedPortfolioKsh)}
+                        {formatPrecisionKsh(animatedPortfolioKsh, pricePrecision, referencePrices, assetMaxPrecision)}
                       </div>
                     </div>
                   </div>
+
+                  {/* Selected Order Book Tier Banner */}
+                  {selectedBookTier && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono tabular-nums">
+                      <div className="min-w-0 truncate text-amber-300">
+                        Loaded {selectedBookTier.source} tier @{' '}
+                        {formatPrecisionKsh(
+                          selectedBookTier.price,
+                          pricePrecision,
+                          referencePrices,
+                          assetMaxPrecision,
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const qStr = formatPrecisionInputString(
+                              selectedBookTier.suggestedAmount,
+                              pricePrecision,
+                              referencePrices,
+                              assetMaxPrecision,
+                            );
+                            handleAmountChange(qStr);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 transition-colors whitespace-nowrap"
+                          title="Reset amount to suggested tier liquidity"
+                        >
+                          Use {formatPrecisionQty(selectedBookTier.suggestedAmount, pricePrecision, assetMaxPrecision)}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBookTier(null)}
+                          className="p-0.5 text-slate-400 hover:text-white rounded"
+                          title="Clear tier selection"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
@@ -727,21 +1018,25 @@ export function SpotTradePage() {
                           ? side === 'buy'
                             ? 'Market Buy (DEX +0.1%)'
                             : 'Market Sell (DEX -0.1%)'
-                          : 'Limit Price (KSH)'}
+                          : 'Selected Price (KSH)'}
                       </label>
                       <input
                         type="number"
-                        step="0.01"
-                        min="0.01"
+                        step={orderType === 'market' ? 'any' : precisionCfg.step}
+                        min="0"
                         disabled={orderType === 'market'}
-                        value={orderType === 'market' ? marketExecPrice.toFixed(2) : limitPrice}
-                        onChange={(e) => setLimitPrice(e.target.value)}
+                        value={
+                          orderType === 'market'
+                            ? formatPrecisionInputString(marketExecPrice, pricePrecision, referencePrices, assetMaxPrecision)
+                            : limitPrice
+                        }
+                        onChange={(e) => handleLimitPriceChange(e.target.value)}
                         className="w-full px-3 py-2 bg-[#0B0F15] border border-[#232B38] rounded font-mono text-sm text-white disabled:opacity-75 focus:outline-none focus:border-amber-500"
                       />
                     </div>
                     <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="text-xs text-slate-400">Quantity</label>
+                      <div className="flex items-center justify-between mb-1 gap-1">
+                        <label className="text-xs text-slate-400">Amount ({company.symbol})</label>
                         <div className="flex items-center gap-1">
                           {[0.25, 0.5, 1].map((frac) => (
                             <button
@@ -756,36 +1051,96 @@ export function SpotTradePage() {
                         </div>
                       </div>
                       <input
+                        ref={amountInputRef}
                         type="number"
-                        step="1"
-                        min="1"
+                        step="any"
+                        min="0"
                         value={quantity}
-                        onChange={(e) => setQuantity(e.target.value)}
+                        onChange={(e) => handleAmountChange(e.target.value)}
                         className="w-full px-3 py-2 bg-[#0B0F15] border border-[#232B38] rounded font-mono text-sm text-white focus:outline-none focus:border-amber-500"
                       />
                     </div>
                   </div>
 
+                  {/* Bidirectional Total Value (KSH) Input */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs text-slate-400">Total Value (KSH)</label>
+                      <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        Avail:{' '}
+                        {side === 'buy'
+                          ? formatPrecisionKsh(account.kshBalance, pricePrecision, referencePrices, assetMaxPrecision)
+                          : `${formatPrecisionQty(heldShares, pricePrecision, assetMaxPrecision)} ${company.symbol}`}
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="Enter total KSH to auto-calculate shares"
+                      value={
+                        totalInput ||
+                        (orderNotionalKsh > 0
+                          ? formatPrecisionInputString(orderNotionalKsh, pricePrecision, referencePrices, assetMaxPrecision)
+                          : '')
+                      }
+                      onChange={(e) => handleTotalChange(e.target.value)}
+                      className={`w-full px-3 py-2 bg-[#0B0F15] border rounded font-mono text-sm text-white focus:outline-none ${
+                        exceedsBalance
+                          ? 'border-rose-500/70 focus:border-rose-500'
+                          : 'border-[#232B38] focus:border-amber-500'
+                      }`}
+                    />
+                  </div>
+
+                  {/* Trade Safety Breakdown */}
                   <div className="space-y-1 text-xs font-mono pt-2 border-t border-[#1E2633] tabular-nums">
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-400">DEX Reference Price</span>
-                      <span className="text-slate-300">{formatKsh(spotPricing.dexReferencePrice)}</span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-400">0.1% Platform Spread</span>
-                      <span className="text-amber-400">{formatKsh(estSpreadRevenueKsh)}</span>
+                      <span className="text-slate-400">Selected Price</span>
+                      <span className="text-slate-200">
+                        {formatPrecisionKsh(parsedPrice, pricePrecision, referencePrices, assetMaxPrecision)}
+                      </span>
                     </div>
                     <div className="flex items-center justify-between">
                       <span className="text-slate-400">
-                        {side === 'buy' ? 'Total KSH Deduction' : 'Net KSH Credited'}
+                        {side === 'buy' ? 'Estimated Cost' : 'Gross Proceeds'}
                       </span>
-                      <span className="text-slate-100 font-semibold">{formatKsh(estTotalKsh)}</span>
+                      <span className="text-slate-300">
+                        {formatPrecisionKsh(
+                          orderType === 'market' ? estBaseCostDec.toNumber() : orderNotionalKsh,
+                          pricePrecision,
+                          referencePrices,
+                          assetMaxPrecision,
+                        )}
+                      </span>
                     </div>
-                    {orderType === 'limit' && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">Trading Fee (0.1%)</span>
+                      <span className="text-amber-400">
+                        {formatPrecisionKsh(estSpreadRevenueKsh, pricePrecision, referencePrices, assetMaxPrecision)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between pt-1 border-t border-[#1E2633]/70">
+                      <span className="text-slate-300 font-semibold">Final Amount</span>
+                      <span className="text-white font-semibold">
+                        {formatPrecisionKsh(estFinalAmountKsh, pricePrecision, referencePrices, assetMaxPrecision)}
+                      </span>
+                    </div>
+                    {exceedsBalance && (
+                      <div className="flex items-center gap-1.5 text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1.5 font-sans mt-1">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {side === 'buy'
+                            ? `Order exceeds available balance (${formatPrecisionKsh(account.kshBalance, pricePrecision, referencePrices, assetMaxPrecision)}).`
+                            : `Order exceeds held shares (${formatPrecisionQty(heldShares, pricePrecision, assetMaxPrecision)} ${company.symbol}).`}
+                        </span>
+                      </div>
+                    )}
+                    {!exceedsBalance && orderType === 'limit' && (
                       <div className="text-[11px] text-slate-500 pt-0.5 font-sans">
                         {limitCrossesSpot
-                          ? 'Limit price crosses live DEX spread — executes & settles immediately (unused KSH refunded).'
-                          : 'Limit price rests on CLOB book — locks required assets until filled or cancelled.'}
+                          ? 'Limit price crosses live AMM/DEX spread — executes immediately (unused KSH refunded).'
+                          : 'Limit price rests on CLOB book — locks exact funds until filled or cancelled.'}
                       </div>
                     )}
                   </div>
@@ -793,7 +1148,13 @@ export function SpotTradePage() {
                   <motion.button
                     type="submit"
                     whileTap={{ scale: 0.985 }}
-                    disabled={submitting || activeTradeLock || parsedQty <= 0 || parsedPrice <= 0}
+                    disabled={
+                      submitting ||
+                      activeTradeLock ||
+                      parsedQty <= 0 ||
+                      parsedPrice <= 0 ||
+                      exceedsBalance
+                    }
                     className={`w-full py-2.5 px-4 rounded-md font-semibold text-sm transition-colors ${
                       side === 'buy'
                         ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
@@ -802,7 +1163,11 @@ export function SpotTradePage() {
                   >
                     {submitting || activeTradeLock
                       ? 'Settling Balances...'
-                      : `${side === 'buy' ? 'Place Buy' : 'Place Sell'} ${orderType === 'market' ? 'Market' : 'Limit'} Order`}
+                      : exceedsBalance
+                        ? side === 'buy'
+                          ? 'Insufficient KSH Balance'
+                          : `Insufficient ${company.symbol} Shares`
+                        : `Confirm ${side === 'buy' ? 'Buy' : 'Sell'} ${orderType === 'market' ? 'Market' : 'Limit'} Order`}
                   </motion.button>
                 </motion.form>
 
@@ -840,10 +1205,19 @@ export function SpotTradePage() {
                                   {ord.side.toUpperCase()}
                                 </span>{' '}
                                 <span className="text-slate-200">
-                                  {ord.quantity} @ {ord.price.toFixed(2)}
+                                  {formatPrecisionQty(ord.quantity, pricePrecision, assetMaxPrecision)} @{' '}
+                                  {formatPrecisionPrice(ord.price, pricePrecision, referencePrices, assetMaxPrecision)}
                                 </span>
-                                <div className="text-[11px] text-slate-500 mt-0.5">
-                                  Filled {ord.filledQuantity}/{ord.quantity} · {ord.status}
+                                <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                                  Filled {formatPrecisionQty(ord.filledQuantity, pricePrecision, assetMaxPrecision)} · Rem{' '}
+                                  <span className="text-slate-300">
+                                    {formatPrecisionQty(
+                                      Math.max(0, new Decimal(ord.quantity).minus(ord.filledQuantity).toNumber()),
+                                      pricePrecision,
+                                      assetMaxPrecision,
+                                    )}
+                                  </span>{' '}
+                                  · {ord.status}
                                 </div>
                               </div>
                               <button
@@ -913,131 +1287,24 @@ export function SpotTradePage() {
                 mobilePanel === 'terminal' ? 'hidden xl:block' : 'block'
               }`}
             >
-              <div
-                ref={bookContainerRef}
-                className="bg-[#11161F]/95 border border-[#1E2633] rounded-lg p-4"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <h3 className="text-sm font-semibold text-white">Orderbook</h3>
-                  <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
-                    {indexedBook && (
-                      <span
-                        className={
-                          indexedBook.dominance === 'buyer'
-                            ? 'text-emerald-400'
-                            : indexedBook.dominance === 'seller'
-                              ? 'text-rose-400'
-                              : 'text-slate-400'
-                        }
-                      >
-                        {indexedBook.dominance === 'buyer'
-                          ? `Buy ${indexedBook.buyPressurePct.toFixed(0)}%`
-                          : indexedBook.dominance === 'seller'
-                            ? `Sell ${indexedBook.sellPressurePct.toFixed(0)}%`
-                            : '50/50'}
-                      </span>
-                    )}
-                    <span className="text-slate-500">
-                      {activePool ? 'CLOB + DEX' : 'CLOB Desk'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Bid / Ask Depth Imbalance Bar (GSAP animated) */}
-                <div className="mb-3 space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
-                    <span className="text-emerald-400">
-                      Bids {formatCompactKsh(book.bidDepthKsh)}
-                    </span>
-                    <span>
-                      VWAP {formatKsh(analytics.recentVwap || spotPricing.dexReferencePrice)}
-                    </span>
-                    <span className="text-rose-400">
-                      Asks {formatCompactKsh(book.askDepthKsh)}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full bg-rose-500/40 rounded overflow-hidden">
-                    <div
-                      ref={imbalanceBarRef}
-                      className="h-full w-full bg-emerald-500 origin-left"
-                      style={{
-                        transform: `scaleX(${Math.min(0.95, Math.max(0.05, (book.imbalanceRatio + 1) / 2))})`,
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 text-[11px] text-slate-500 font-mono pb-1.5 border-b border-[#1E2633]">
-                  <span>Price (KSH)</span>
-                  <span className="text-right">Size</span>
-                  <span className="text-right">Total</span>
-                </div>
-
-                <div className="space-y-0.5 py-1.5">
-                  {[...book.asks].slice(0, 7).reverse().map((lvl) => (
-                    <button
-                      key={`ask-${lvl.price}`}
-                      type="button"
-                      onClick={() => {
-                        setOrderType('limit');
-                        setLimitPrice(lvl.price.toFixed(2));
-                      }}
-                      className="w-full relative grid grid-cols-3 text-xs font-mono py-1 px-1 hover:bg-slate-800/40 rounded text-left tabular-nums transition-colors"
-                    >
-                      <div
-                        className="absolute right-0 top-0 bottom-0 bg-rose-500/12 pointer-events-none"
-                        style={{
-                          width: `${Math.min(100, (lvl.cumulativeQty / book.maxBookQty) * 100)}%`,
-                        }}
-                      />
-                      <span className="text-rose-400 relative z-10">{lvl.price.toFixed(2)}</span>
-                      <span className="text-right text-slate-200 relative z-10">
-                        {lvl.quantity.toLocaleString()}
-                      </span>
-                      <span className="text-right text-slate-400 relative z-10">
-                        {Math.round(lvl.totalKsh).toLocaleString()}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-
-                <div className="my-1.5 py-1.5 px-2 bg-[#0B0F15] border border-[#1E2633] rounded flex items-center justify-between text-xs font-mono tabular-nums">
-                  <span className="text-white font-semibold">
-                    {formatKsh(spotPricing.dexReferencePrice)}
-                  </span>
-                  <span className="text-slate-400">
-                    Spread: {spotPricing.sellPrice.toFixed(2)} / {spotPricing.buyPrice.toFixed(2)}
-                  </span>
-                </div>
-
-                <div className="space-y-0.5 py-1.5">
-                  {book.bids.slice(0, 7).map((lvl) => (
-                    <button
-                      key={`bid-${lvl.price}`}
-                      type="button"
-                      onClick={() => {
-                        setOrderType('limit');
-                        setLimitPrice(lvl.price.toFixed(2));
-                      }}
-                      className="w-full relative grid grid-cols-3 text-xs font-mono py-1 px-1 hover:bg-slate-800/40 rounded text-left tabular-nums transition-colors"
-                    >
-                      <div
-                        className="absolute right-0 top-0 bottom-0 bg-emerald-500/12 pointer-events-none"
-                        style={{
-                          width: `${Math.min(100, (lvl.cumulativeQty / book.maxBookQty) * 100)}%`,
-                        }}
-                      />
-                      <span className="text-emerald-400 relative z-10">{lvl.price.toFixed(2)}</span>
-                      <span className="text-right text-slate-200 relative z-10">
-                        {lvl.quantity.toLocaleString()}
-                      </span>
-                      <span className="text-right text-slate-400 relative z-10">
-                        {Math.round(lvl.totalKsh).toLocaleString()}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {hybridBook && (
+                <HybridOrderBook
+                  book={hybridBook}
+                  symbol={company.symbol}
+                  vwap={analytics.recentVwap || spotPricing.dexReferencePrice}
+                  lastTradedPrice={lastTradedPrice}
+                  pricePrecision={pricePrecision}
+                  referencePrices={referencePrices}
+                  assetMaxPrecision={assetMaxPrecision}
+                  spreadMode={spreadMode}
+                  onSpreadModeChange={setSpreadMode}
+                  selectedPrice={selectedBookTier?.price ?? null}
+                  selectedSide={selectedBookTier?.side ?? null}
+                  onSelectLevel={handleSelectBookLevel}
+                  imbalanceBarRef={imbalanceBarRef}
+                  containerRef={bookContainerRef}
+                />
+              )}
 
               {/* Recent Market Trades & Orderflow Summary */}
               <div className="bg-[#11161F]/95 border border-[#1E2633] rounded-lg p-4 space-y-3">
@@ -1072,11 +1339,11 @@ export function SpotTradePage() {
                           transition={{ duration: 0.16 }}
                           className="grid grid-cols-3 text-xs font-mono py-0.5 tabular-nums"
                         >
-                          <span className={trd.side === 'buy' ? 'text-emerald-400' : 'text-rose-400'}>
-                            {trd.price.toFixed(2)}
+                          <span className={trd.side === 'buy' ? 'text-emerald-400 truncate' : 'text-rose-400 truncate'}>
+                            {formatPrecisionPrice(trd.price, pricePrecision, referencePrices, assetMaxPrecision)}
                           </span>
-                          <span className="text-right text-slate-200">
-                            {trd.quantity.toLocaleString()}
+                          <span className="text-right text-slate-200 truncate">
+                            {formatPrecisionQty(trd.quantity, pricePrecision, assetMaxPrecision)}
                           </span>
                           <span className="text-right text-slate-500">{trd.executionType}</span>
                         </motion.div>
@@ -1089,8 +1356,8 @@ export function SpotTradePage() {
                 <div className="pt-2.5 border-t border-[#1E2633] grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
                   <div>
                     <div className="text-slate-500">Position Value</div>
-                    <div className="text-slate-200 font-semibold">
-                      {formatKsh(portfolio.symbolMarketValueKsh)}
+                    <div className="text-slate-200 font-semibold truncate">
+                      {formatPrecisionKsh(portfolio.symbolMarketValueKsh, pricePrecision, referencePrices, assetMaxPrecision)}
                     </div>
                   </div>
                   <div className="text-right">
@@ -1098,12 +1365,12 @@ export function SpotTradePage() {
                     <div
                       className={
                         portfolio.unrealizedPnlKsh >= 0
-                          ? 'text-emerald-400 font-semibold'
-                          : 'text-rose-400 font-semibold'
+                          ? 'text-emerald-400 font-semibold truncate'
+                          : 'text-rose-400 font-semibold truncate'
                       }
                     >
                       {portfolio.unrealizedPnlKsh >= 0 ? '+' : ''}
-                      {formatKsh(portfolio.unrealizedPnlKsh)} ({formatPct(portfolio.unrealizedPnlPct)})
+                      {formatPrecisionKsh(portfolio.unrealizedPnlKsh, pricePrecision, referencePrices, assetMaxPrecision)} ({formatPct(portfolio.unrealizedPnlPct)})
                     </div>
                   </div>
                 </div>

@@ -101,9 +101,9 @@ export class ChartAnimationController {
       duration,
       ease,
       onUpdate: () => {
-        const roundedClose = Number(proxy.close.toFixed(2));
-        const roundedHigh = Number(Math.max(proxy.high, proxy.open, roundedClose).toFixed(2));
-        const roundedLow = Number(Math.min(proxy.low, proxy.open, roundedClose).toFixed(2));
+        const roundedClose = Number(proxy.close.toFixed(12));
+        const roundedHigh = Number(Math.max(proxy.high, proxy.open, roundedClose).toFixed(12));
+        const roundedLow = Number(Math.min(proxy.low, proxy.open, roundedClose).toFixed(12));
         const bullish = roundedClose >= proxy.open;
 
         candleSeries.update({
@@ -116,7 +116,7 @@ export class ChartAnimationController {
 
         volumeSeries.update({
           time: proxy.time as UTCTimestamp,
-          value: Number(Math.max(0, proxy.volume).toFixed(2)),
+          value: Number(Math.max(0, proxy.volume).toFixed(8)),
           color: bullish
             ? isLargeOrder
               ? 'rgba(16, 185, 129, 0.65)'

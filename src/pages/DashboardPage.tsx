@@ -313,8 +313,8 @@ export function DashboardPage() {
                         <div className="text-sm font-semibold text-white truncate">
                           {comp.name} <span className="font-mono text-xs text-amber-400 ml-1">{comp.symbol}</span>
                         </div>
-                        <div className="text-xs text-slate-500 font-mono">
-                          Reg: {comp.registrationNumber} · Supply: {comp.totalSupply.toLocaleString()} @ {formatKsh(comp.currentPrice)}
+                        <div className="text-xs text-slate-500 font-mono tabular-nums">
+                          Reg: {comp.registrationNumber} · Cap: {comp.totalSupply.toLocaleString()} · AMM: {comp.circulatingSupply.toLocaleString()} · Reserve: {comp.creatorReservedSupply.toLocaleString()} @ {formatKsh(comp.currentPrice)}
                         </div>
                       </div>
                     </div>

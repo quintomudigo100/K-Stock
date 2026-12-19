@@ -34,8 +34,8 @@ export function applyTradeToCandleSeries(
   timeframe: Timeframe,
 ): CandleMutationResult {
   const bucketSec = alignCandleBucketSec(trade.timestamp, timeframe);
-  const price = Number(trade.price.toFixed(2));
-  const qty = Number(Math.max(0.0001, trade.quantity).toFixed(4));
+  const price = Number(trade.price.toFixed(12));
+  const qty = Number(Math.max(1e-8, trade.quantity).toFixed(8));
 
   const next = [...existing];
   const last = next[next.length - 1];
@@ -95,10 +95,10 @@ export function applyTradeToCandleSeries(
   const updated: OhlcvCandle = {
     time: prev.time,
     open: prev.open,
-    high: Number(Math.max(prev.high, price).toFixed(2)),
-    low: Number(Math.min(prev.low, price).toFixed(2)),
+    high: Number(Math.max(prev.high, price).toFixed(12)),
+    low: Number(Math.min(prev.low, price).toFixed(12)),
     close: price,
-    volume: Number((prev.volume + qty).toFixed(4)),
+    volume: Number((prev.volume + qty).toFixed(8)),
   };
   next[targetIdx] = updated;
 
@@ -195,13 +195,13 @@ export function buildRealTimeCandlesFromTrades(params: {
   // Ensure the latest candle reflects live company.currentPrice if price moved via liquidity pool
   const tail = series[series.length - 1];
   const nowBucket = alignCandleBucketSec(Date.now(), timeframe);
-  if (tail && currentPrice > 0 && Math.abs(tail.close - currentPrice) > 0.005) {
+  if (tail && currentPrice > 0 && Math.abs(tail.close - currentPrice) > 1e-12) {
     if (nowBucket === tail.time) {
       series[series.length - 1] = {
         ...tail,
-        high: Number(Math.max(tail.high, currentPrice).toFixed(2)),
-        low: Number(Math.min(tail.low, currentPrice).toFixed(2)),
-        close: Number(currentPrice.toFixed(2)),
+        high: Number(Math.max(tail.high, currentPrice).toFixed(12)),
+        low: Number(Math.min(tail.low, currentPrice).toFixed(12)),
+        close: Number(currentPrice.toFixed(12)),
       };
     }
   }

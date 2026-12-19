@@ -36,6 +36,7 @@ import {
   type EscrowProvider,
   type EscrowTransaction,
   type LiquidityPool,
+  type OrderBookRecord,
   type PlatformFeeConfig,
   type PlatformTreasury,
   type ShareHolding,
@@ -332,6 +333,7 @@ export interface SyncCallbacks {
   onTreasury: (treasury: PlatformTreasury) => void;
   onFeeConfig: (feeConfig: PlatformFeeConfig) => void;
   onWalletTransfers: (transfers: WalletTransfer[]) => void;
+  onOrderBooks: (books: OrderBookRecord[]) => void;
 }
 
 function mapWalletTransferDoc(d: Record<string, unknown>): WalletTransfer {
@@ -351,6 +353,16 @@ function mapWalletTransferDoc(d: Record<string, unknown>): WalletTransfer {
 }
 
 function mapCompanyDoc(d: Record<string, unknown>): CompanyStock {
+  const totalSupply = Number(d.totalSupply ?? 0);
+  const circulatingSupply = Number(d.circulatingSupply ?? totalSupply);
+  const initialSupply = Number(d.initialSupply ?? circulatingSupply);
+  const creatorReservedSupply = Number(
+    d.creatorReservedSupply ?? Math.max(0, totalSupply - circulatingSupply),
+  );
+  const currentPrice = Number(d.currentPrice ?? 0);
+  const initialPrice = Number(d.initialPrice ?? currentPrice);
+  const ammLiquidityAmount = Number(d.ammLiquidityAmount ?? 0);
+
   return {
     symbol: String(d.symbol),
     name: String(d.name),
@@ -363,12 +375,16 @@ function mapCompanyDoc(d: Record<string, unknown>): CompanyStock {
     rejectionReason: String(d.rejectionReason ?? ''),
     reviewedBy: String(d.reviewedBy ?? ''),
     resubmissionCount: Number(d.resubmissionCount ?? 0),
-    totalSupply: Number(d.totalSupply),
-    circulatingSupply: Number(d.circulatingSupply),
-    currentPrice: Number(d.currentPrice),
-    prevPrice24h: Number(d.prevPrice24h),
-    volume24h: Number(d.volume24h),
-    dividendPoolKsh: Number(d.dividendPoolKsh),
+    totalSupply,
+    initialSupply,
+    circulatingSupply,
+    creatorReservedSupply,
+    initialPrice,
+    ammLiquidityAmount,
+    currentPrice,
+    prevPrice24h: Number(d.prevPrice24h ?? currentPrice),
+    volume24h: Number(d.volume24h ?? 0),
+    dividendPoolKsh: Number(d.dividendPoolKsh ?? 0),
     createdAt: tsToIso(d.createdAt),
     updatedAt: tsToIso(d.updatedAt),
   };
@@ -953,6 +969,40 @@ export function subscribeExchangeFirestore(
         });
       },
       (err) => console.warn('Incoming wallet transfers listener notice:', err),
+    ),
+  );
+
+  // 16. Real-time Hybrid AMM + CLOB Order Books
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'orderBooks'), where('ammPrice', '>', 0), limit(50)),
+      (snap) => {
+        const books: OrderBookRecord[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          const mapLevels = (raw: unknown): OrderBookRecord['bidLevels'] =>
+            Array.isArray(raw)
+              ? raw.slice(0, 10).map((item) => {
+                  const row = item as Record<string, unknown>;
+                  return {
+                    price: Number(row.price ?? 0),
+                    amount: Number(row.amount ?? 0),
+                    totalKsh: Number(row.totalKsh ?? 0),
+                    source: (row.source === 'CLOB' || row.source === 'HYBRID' ? row.source : 'AMM'),
+                  };
+                })
+              : [];
+          return {
+            stockId: String(d.stockId ?? docSnap.id),
+            ammPrice: Number(d.ammPrice ?? 0),
+            spreadStepPct: Number(d.spreadStepPct ?? 0.001),
+            bidLevels: mapLevels(d.bidLevels),
+            askLevels: mapLevels(d.askLevels),
+            updatedAt: tsToIso(d.updatedAt),
+          };
+        });
+        cb.onOrderBooks(books);
+      },
+      (err) => console.warn('OrderBooks listener notice:', err),
     ),
   );
 

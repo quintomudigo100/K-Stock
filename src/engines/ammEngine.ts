@@ -56,17 +56,17 @@ export function quoteAmmSwap(
 
     return {
       inputAmount: amountIn.toNumber(),
-      outputAmount: Number(sharesOut.toFixed(6)),
-      feeKsh: Number(totalFeeKsh.toFixed(4)),
-      treasuryFeeKsh: Number(treasuryFee.toFixed(4)),
-      shareholderFeeKsh: Number(shareholderFee.toFixed(4)),
-      effectivePrice: Number(effectivePrice.toFixed(4)),
-      spotPriceBefore: Number(spotBefore.toFixed(4)),
-      spotPriceAfter: Number(spotAfter.toFixed(4)),
-      priceImpactPct: Number(priceImpact.toFixed(3)),
-      newShareReserve: Number(newShareReserve.toFixed(6)),
-      newKshReserve: Number(newKshReserve.toFixed(4)),
-      kInvariant: Number(newShareReserve.mul(newKshReserve).toFixed(4)),
+      outputAmount: Number(sharesOut.toFixed(8)),
+      feeKsh: Number(totalFeeKsh.toFixed(8)),
+      treasuryFeeKsh: Number(treasuryFee.toFixed(8)),
+      shareholderFeeKsh: Number(shareholderFee.toFixed(8)),
+      effectivePrice: Number(effectivePrice.toFixed(12)),
+      spotPriceBefore: Number(spotBefore.toFixed(12)),
+      spotPriceAfter: Number(spotAfter.toFixed(12)),
+      priceImpactPct: Number(priceImpact.toFixed(6)),
+      newShareReserve: Number(newShareReserve.toFixed(8)),
+      newKshReserve: Number(newKshReserve.toFixed(8)),
+      kInvariant: Number(newShareReserve.mul(newKshReserve).toFixed(8)),
     };
   } else {
     // shares_to_ksh: compute gross KSH out from constant product, then deduct 0.1% KSH fee
@@ -89,17 +89,17 @@ export function quoteAmmSwap(
 
     return {
       inputAmount: amountIn.toNumber(),
-      outputAmount: Number(netKshOut.toFixed(4)),
-      feeKsh: Number(totalFeeKsh.toFixed(4)),
-      treasuryFeeKsh: Number(treasuryFee.toFixed(4)),
-      shareholderFeeKsh: Number(shareholderFee.toFixed(4)),
-      effectivePrice: Number(effectivePrice.toFixed(4)),
-      spotPriceBefore: Number(spotBefore.toFixed(4)),
-      spotPriceAfter: Number(spotAfter.toFixed(4)),
-      priceImpactPct: Number(priceImpact.toFixed(3)),
-      newShareReserve: Number(newShareReserve.toFixed(6)),
-      newKshReserve: Number(newKshReserveBeforeFee.toFixed(4)),
-      kInvariant: Number(newShareReserve.mul(newKshReserveBeforeFee).toFixed(4)),
+      outputAmount: Number(netKshOut.toFixed(8)),
+      feeKsh: Number(totalFeeKsh.toFixed(8)),
+      treasuryFeeKsh: Number(treasuryFee.toFixed(8)),
+      shareholderFeeKsh: Number(shareholderFee.toFixed(8)),
+      effectivePrice: Number(effectivePrice.toFixed(12)),
+      spotPriceBefore: Number(spotBefore.toFixed(12)),
+      spotPriceAfter: Number(spotAfter.toFixed(12)),
+      priceImpactPct: Number(priceImpact.toFixed(6)),
+      newShareReserve: Number(newShareReserve.toFixed(8)),
+      newKshReserve: Number(newKshReserveBeforeFee.toFixed(8)),
+      kInvariant: Number(newShareReserve.mul(newKshReserveBeforeFee).toFixed(8)),
     };
   }
 }
@@ -119,9 +119,9 @@ export function computeAddLiquidity(
   const spot = ksh.div(s);
 
   return {
-    shareReserve: Number(s.toFixed(6)),
-    kshReserve: Number(ksh.toFixed(4)),
-    kInvariant: Number(kInv.toFixed(4)),
-    spotPrice: Number(spot.toFixed(4)),
+    shareReserve: Number(s.toFixed(8)),
+    kshReserve: Number(ksh.toFixed(8)),
+    kInvariant: Number(kInv.toFixed(8)),
+    spotPrice: Number(spot.toFixed(12)),
   };
 }

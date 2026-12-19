@@ -50,7 +50,11 @@
         "reviewedBy": { "type": "string", "maxLength": 128 },
         "resubmissionCount": { "type": "number" },
         "totalSupply": { "type": "number" },
+        "initialSupply": { "type": "number" },
         "circulatingSupply": { "type": "number" },
+        "creatorReservedSupply": { "type": "number" },
+        "initialPrice": { "type": "number" },
+        "ammLiquidityAmount": { "type": "number" },
         "currentPrice": { "type": "number" },
         "prevPrice24h": { "type": "number" },
         "volume24h": { "type": "number" },
@@ -61,7 +65,8 @@
       "required": [
         "symbol", "name", "registrationNumber", "sector", "description", "logoUrl",
         "creatorUid", "approvalStatus", "rejectionReason", "reviewedBy", "resubmissionCount",
-        "totalSupply", "circulatingSupply", "currentPrice", "prevPrice24h",
+        "totalSupply", "initialSupply", "circulatingSupply", "creatorReservedSupply",
+        "initialPrice", "ammLiquidityAmount", "currentPrice", "prevPrice24h",
         "volume24h", "dividendPoolKsh", "createdAt", "updatedAt"
       ]
     },
@@ -315,6 +320,20 @@
         "id", "senderUid", "senderEmail", "recipientUid", "recipientEmail",
         "amountKsh", "status", "idempotencyKey", "errorReason", "createdAt", "updatedAt"
       ]
+    },
+    "OrderBook": {
+      "title": "OrderBook",
+      "description": "Synchronized hybrid AMM + CLOB order book snapshot centered on the live AMM market price.",
+      "type": "object",
+      "properties": {
+        "stockId": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "ammPrice": { "type": "number" },
+        "spreadStepPct": { "type": "number" },
+        "bidLevels": { "type": "array", "description": "Bounded top 5-10 bid price levels (maps with price, amount, totalKsh, source)." },
+        "askLevels": { "type": "array", "description": "Bounded top 5-10 ask price levels (maps with price, amount, totalKsh, source)." },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["stockId", "ammPrice", "spreadStepPct", "bidLevels", "askLevels", "updatedAt"]
     }
   },
   "firestore": {
@@ -385,6 +404,10 @@
     "/walletTransfers/{transferId}": {
       "schema": { "$ref": "#/entities/WalletTransfer" },
       "description": "Peer-to-peer KSH wallet transfer ledger and automatic receiver settlement records."
+    },
+    "/orderBooks/{symbol}": {
+      "schema": { "$ref": "#/entities/OrderBook" },
+      "description": "Live hybrid AMM + CLOB order book snapshots indexed by approved stock symbol."
     }
   }
 }

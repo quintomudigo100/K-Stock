@@ -91,7 +91,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'symbol', 'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
           'creatorUid', 'approvalStatus', 'rejectionReason', 'reviewedBy', 'resubmissionCount',
-          'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
+          'totalSupply', 'initialSupply', 'circulatingSupply', 'creatorReservedSupply',
+          'initialPrice', 'ammLiquidityAmount', 'currentPrice', 'prevPrice24h',
           'volume24h', 'dividendPoolKsh', 'createdAt', 'updatedAt'
         ]) &&
         isValidSymbol(data.symbol) && data.symbol == sym &&
@@ -107,6 +108,10 @@ service cloud.firestore {
         data.resubmissionCount is number && data.resubmissionCount >= 0 &&
         data.totalSupply is number && data.totalSupply > 0 &&
         data.circulatingSupply is number && data.circulatingSupply >= 0 && data.circulatingSupply <= data.totalSupply &&
+        (!('initialSupply' in data) || (data.initialSupply is number && data.initialSupply > 0 && data.initialSupply <= data.totalSupply)) &&
+        (!('creatorReservedSupply' in data) || (data.creatorReservedSupply is number && data.creatorReservedSupply >= 0 && data.creatorReservedSupply <= data.totalSupply)) &&
+        (!('initialPrice' in data) || (data.initialPrice is number && data.initialPrice > 0)) &&
+        (!('ammLiquidityAmount' in data) || (data.ammLiquidityAmount is number && data.ammLiquidityAmount >= 0)) &&
         data.currentPrice is number && data.currentPrice > 0 &&
         data.prevPrice24h is number && data.prevPrice24h > 0 &&
         data.volume24h is number && data.volume24h >= 0 &&
@@ -326,6 +331,33 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidOrderBook(data, sym) {
+      return data.keys().hasAll(['stockId', 'ammPrice', 'spreadStepPct', 'bidLevels', 'askLevels', 'updatedAt']) &&
+        data.keys().hasOnly(['stockId', 'ammPrice', 'spreadStepPct', 'bidLevels', 'askLevels', 'updatedAt']) &&
+        isValidSymbol(data.stockId) && data.stockId == sym &&
+        data.ammPrice is number && data.ammPrice > 0 &&
+        data.spreadStepPct is number && data.spreadStepPct >= 0.0001 && data.spreadStepPct <= 0.1 &&
+        data.bidLevels is list && data.bidLevels.size() <= 10 &&
+        (data.bidLevels.size() == 0 || (
+          data.bidLevels[0] is map &&
+          data.bidLevels[0].keys().hasOnly(['price', 'amount', 'totalKsh', 'source']) &&
+          data.bidLevels[0].price is number && data.bidLevels[0].price > 0 &&
+          data.bidLevels[0].amount is number && data.bidLevels[0].amount >= 0 &&
+          data.bidLevels[0].totalKsh is number && data.bidLevels[0].totalKsh >= 0 &&
+          data.bidLevels[0].source in ['AMM', 'CLOB', 'HYBRID']
+        )) &&
+        data.askLevels is list && data.askLevels.size() <= 10 &&
+        (data.askLevels.size() == 0 || (
+          data.askLevels[0] is map &&
+          data.askLevels[0].keys().hasOnly(['price', 'amount', 'totalKsh', 'source']) &&
+          data.askLevels[0].price is number && data.askLevels[0].price > 0 &&
+          data.askLevels[0].amount is number && data.askLevels[0].amount >= 0 &&
+          data.askLevels[0].totalKsh is number && data.askLevels[0].totalKsh >= 0 &&
+          data.askLevels[0].source in ['AMM', 'CLOB', 'HYBRID']
+        )) &&
+        data.updatedAt is timestamp;
+    }
+
     // Admins registry (Only Super Admin mudigoomondi@gmail.com can grant/revoke admins)
     match /admins/{adminUid} {
       allow get: if isSignedIn() && (request.auth.uid == adminUid || isAdmin());
@@ -471,6 +503,13 @@ service cloud.firestore {
         incoming().rejectionReason == '' &&
         incoming().reviewedBy == '' &&
         incoming().resubmissionCount == 0 &&
+        incoming().keys().hasAll(['initialSupply', 'creatorReservedSupply', 'initialPrice', 'ammLiquidityAmount']) &&
+        incoming().initialSupply <= incoming().totalSupply &&
+        incoming().circulatingSupply == incoming().initialSupply &&
+        incoming().creatorReservedSupply == incoming().totalSupply - incoming().initialSupply &&
+        incoming().ammLiquidityAmount >= (incoming().initialSupply * incoming().initialPrice) - 0.01 &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.kshBalance <=
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kshBalance - incoming().ammLiquidityAmount + 0.01 &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerified() && isValidSymbol(symbol) &&
@@ -486,16 +525,22 @@ service cloud.firestore {
                 incoming().approvalStatus == 'pending' &&
                 incoming().rejectionReason == '' &&
                 incoming().resubmissionCount == existing().resubmissionCount + 1 &&
+                (!('initialSupply' in incoming()) || incoming().initialSupply <= incoming().totalSupply) &&
+                (!('creatorReservedSupply' in incoming()) || incoming().creatorReservedSupply == incoming().totalSupply - incoming().initialSupply) &&
+                (!('ammLiquidityAmount' in incoming()) || incoming().ammLiquidityAmount >= (incoming().initialSupply * incoming().initialPrice) - 0.01) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'name', 'registrationNumber', 'sector', 'description', 'logoUrl',
-                  'totalSupply', 'circulatingSupply', 'currentPrice', 'prevPrice24h',
+                  'totalSupply', 'initialSupply', 'circulatingSupply', 'creatorReservedSupply',
+                  'initialPrice', 'ammLiquidityAmount', 'currentPrice', 'prevPrice24h',
                   'approvalStatus', 'rejectionReason', 'resubmissionCount', 'updatedAt'
                 ])
               ) || (
                 // Trading updates only allowed on approved listings
                 existing().approvalStatus == 'approved' &&
                 incoming().approvalStatus == 'approved' &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['currentPrice', 'volume24h', 'circulatingSupply', 'dividendPoolKsh', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'currentPrice', 'volume24h', 'circulatingSupply', 'creatorReservedSupply', 'dividendPoolKsh', 'updatedAt'
+                ])
               )
             )
           )
@@ -508,9 +553,9 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidSymbol(symbol);
       allow list: if isSignedIn() && resource.data.locked == true;
       allow create: if isVerified() && isValidSymbol(symbol) &&
-        get(/databases/$(database)/documents/companies/$(symbol)).data.approvalStatus == 'approved' &&
+        getAfter(/databases/$(database)/documents/companies/$(symbol)).data.approvalStatus == 'approved' &&
         isValidLiquidityPool(incoming(), symbol) &&
-        incoming().creatorUid == request.auth.uid &&
+        (incoming().creatorUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerified() && isValidSymbol(symbol) &&
@@ -744,6 +789,26 @@ service cloud.firestore {
       allow get: if isSignedIn();
       allow create, update: if isAdmin() && isValidFeeConfig(incoming()) && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // Hybrid AMM + CLOB Order Books (synchronized atomically on approved stocks)
+    match /orderBooks/{symbol} {
+      allow get: if isSignedIn() && isValidSymbol(symbol);
+      allow list: if isSignedIn() && resource.data.ammPrice > 0;
+      allow create: if isVerified() && isValidSymbol(symbol) &&
+        isValidOrderBook(incoming(), symbol) &&
+        get(/databases/$(database)/documents/companies/$(symbol)).data.approvalStatus == 'approved' &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidSymbol(symbol) &&
+        isValidOrderBook(incoming(), symbol) &&
+        incoming().stockId == existing().stockId &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            get(/databases/$(database)/documents/companies/$(symbol)).data.approvalStatus == 'approved' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['ammPrice', 'spreadStepPct', 'bidLevels', 'askLevels', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidSymbol(symbol);
     }
   }
 }

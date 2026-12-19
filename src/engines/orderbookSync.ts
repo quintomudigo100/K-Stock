@@ -66,9 +66,9 @@ export function buildIndexedOrderbook(
       continue;
     }
     const rem = Math.max(0, ord.quantity - ord.filledQuantity);
-    if (rem <= 0.000001) continue;
+    if (rem <= 1e-12) continue;
 
-    const px = Math.round(ord.price * 100) / 100;
+    const px = Number(ord.price.toFixed(12));
     const tree = ord.side === 'buy' ? bidTree : askTree;
     const prev = tree.get(px);
     if (prev) {
@@ -86,15 +86,15 @@ export function buildIndexedOrderbook(
   let bidCum = 0;
   let bidDepthKsh = 0;
   bidTree.forEachPair((price, info) => {
-    const totalKsh = Math.round(price * info.qty * 100) / 100;
+    const totalKsh = Number((price * info.qty).toFixed(8));
     bidDepthKsh += totalKsh;
     bidCum += info.qty;
     const level: IndexedBookLevel = {
       price,
-      qty: Math.round(info.qty * 10000) / 10000,
+      qty: Number(info.qty.toFixed(8)),
       totalKsh,
       orderCount: info.orderCount,
-      cumulativeQty: Math.round(bidCum * 10000) / 10000,
+      cumulativeQty: Number(bidCum.toFixed(8)),
     };
     if (bids.length < 14) bids.push(level);
     bidWallHeap.push(level);
@@ -104,15 +104,15 @@ export function buildIndexedOrderbook(
   let askCum = 0;
   let askDepthKsh = 0;
   askTree.forEachPair((price, info) => {
-    const totalKsh = Math.round(price * info.qty * 100) / 100;
+    const totalKsh = Number((price * info.qty).toFixed(8));
     askDepthKsh += totalKsh;
     askCum += info.qty;
     const level: IndexedBookLevel = {
       price,
-      qty: Math.round(info.qty * 10000) / 10000,
+      qty: Number(info.qty.toFixed(8)),
       totalKsh,
       orderCount: info.orderCount,
-      cumulativeQty: Math.round(askCum * 10000) / 10000,
+      cumulativeQty: Number(askCum.toFixed(8)),
     };
     if (asks.length < 14) asks.push(level);
     askWallHeap.push(level);
@@ -122,11 +122,11 @@ export function buildIndexedOrderbook(
   const bestAsk = asks[0]?.price ?? null;
   const spreadKsh =
     bestBid !== null && bestAsk !== null
-      ? Math.round((bestAsk - bestBid) * 100) / 100
+      ? Number((bestAsk - bestBid).toFixed(12))
       : null;
   const midPrice =
     bestBid !== null && bestAsk !== null
-      ? Math.round(((bestBid + bestAsk) / 2) * 100) / 100
+      ? Number(((bestBid + bestAsk) / 2).toFixed(12))
       : bestBid ?? bestAsk;
 
   const totalDepth = bidDepthKsh + askDepthKsh;
@@ -140,7 +140,7 @@ export function buildIndexedOrderbook(
 
   const topBidWallKsh = bidWallHeap.peek()?.totalKsh ?? 0;
   const topAskWallKsh = askWallHeap.peek()?.totalKsh ?? 0;
-  const maxWall = Math.max(1, topBidWallKsh, topAskWallKsh);
+  const maxWall = Math.max(1e-12, topBidWallKsh, topAskWallKsh);
 
   const heatmapBands: LiquidityHeatmapBand[] = [
     ...asks.slice(0, 8).map((a) => ({
@@ -165,8 +165,8 @@ export function buildIndexedOrderbook(
     bestAsk,
     midPrice,
     spreadKsh,
-    bidDepthKsh: Math.round(bidDepthKsh * 100) / 100,
-    askDepthKsh: Math.round(askDepthKsh * 100) / 100,
+    bidDepthKsh: Number(bidDepthKsh.toFixed(8)),
+    askDepthKsh: Number(askDepthKsh.toFixed(8)),
     dominance,
     buyPressurePct,
     sellPressurePct,
