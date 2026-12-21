@@ -486,7 +486,8 @@ service cloud.firestore {
         isValidUserAccount(incoming(), userId) &&
         (incoming().role == 'trader' || isSuperAdmin()) &&
         incoming().isFrozen == false &&
-        incoming().kshBalance <= 100000 &&
+        incoming().kshBalance == 0 &&
+        incoming().starterClaimed == false &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerified() && isValidId(userId) &&

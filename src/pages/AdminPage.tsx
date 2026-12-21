@@ -1213,12 +1213,35 @@ export function AdminPage() {
             </div>
           </div>
 
+          <div className="bg-[#11161F] border border-emerald-500/25 rounded-lg p-4 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+            <div>
+              <div className="text-[11px] text-slate-400">New Account Wallet Default</div>
+              <div className="font-mono font-bold text-emerald-400 text-sm mt-0.5">KSH 0.00</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Previous default: KSH 100,000</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-400">Policy Scope & Protection</div>
+              <div className="font-semibold text-white mt-0.5">New Registrations Only</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Existing user balances untouched</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-400">Effective Timestamp</div>
+              <div className="font-mono text-slate-200 mt-0.5">2026-12-21T01:31:12-08:00</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Enforced by Firestore Rules</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-400">Responsible System</div>
+              <div className="text-slate-200 mt-0.5">K-STOCK Automated Wallet Policy</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Zero migration balance resets</div>
+            </div>
+          </div>
+
           <div className="bg-[#11161F] border border-[#1E2633] rounded-lg overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#1E2633] flex items-center justify-between">
               <div>
                 <h2 className="text-base font-semibold text-white">Immutable Admin Security Audit Log</h2>
                 <p className="text-xs text-slate-400">
-                  Every share review, user governance change, fee update, cap allocation, and admin approval is permanently recorded
+                  Every share review, user governance change, fee update, cap allocation, wallet initialization policy update, and admin approval is permanently recorded
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-400">{auditLogs.length} entries</span>

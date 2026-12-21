@@ -2,7 +2,7 @@
   "entities": {
     "UserAccount": {
       "title": "UserAccount",
-      "description": "Authenticated K-STOCK user account, KYC verification state, and Main KSH Wallet balance.",
+      "description": "Authenticated K-STOCK user account, KYC verification state, and Main KSH Wallet balance (new accounts initialize at 0 KSh).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -11,7 +11,7 @@
         "role": { "type": "string", "enum": ["trader", "admin"] },
         "kycStatus": { "type": "string", "enum": ["verified", "pending", "suspended"] },
         "isFrozen": { "type": "boolean" },
-        "kshBalance": { "type": "number" },
+        "kshBalance": { "type": "number", "description": "Available trading and wallet balance in KSH (initialized at 0 for new registrations)." },
         "starterClaimed": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

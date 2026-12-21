@@ -45,6 +45,13 @@ import {
   type UserNotification,
   type WalletTransfer,
 } from '../types/exchange';
+import {
+  assertExistingAccountProtected,
+  buildNewUserWalletSeed,
+  buildWalletInitAuditDetails,
+  INITIAL_NEW_ACCOUNT_KSH_BALANCE,
+  WALLET_INIT_AUDIT_LOG_ID,
+} from '../utils/walletInitPolicy';
 
 function tsToIso(val: unknown): string {
   if (val instanceof Timestamp) return val.toDate().toISOString();
@@ -79,25 +86,23 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
   const effectiveIsAdmin = isSuperAdminEmail || isManualAdmin;
 
   if (!userSnap.exists()) {
-    const newAccount = {
+    const newAccount = buildNewUserWalletSeed({
       uid,
-      displayName: (firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Kenya Trader').slice(0, 100),
-      email: (firebaseUser.email || 'trader@kstock.co.ke').slice(0, 160),
-      role: effectiveIsAdmin ? ('admin' as const) : ('trader' as const),
-      kycStatus: firebaseUser.emailVerified ? ('verified' as const) : ('pending' as const),
-      isFrozen: false,
-      kshBalance: 100_000,
-      starterClaimed: true,
+      displayName: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Kenya Trader',
+      email: firebaseUser.email || 'trader@kstock.co.ke',
+      role: effectiveIsAdmin ? 'admin' : 'trader',
+      kycStatus: firebaseUser.emailVerified ? 'verified' : 'pending',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    };
+    });
     try {
       await setDoc(userRef, newAccount);
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
     }
   } else {
-    // Backfill legacy user docs missing kycStatus/isFrozen or ensure super admin role is synced
+    // Backfill legacy user docs missing kycStatus/isFrozen or ensure super admin role is synced.
+    // Safeguard: NEVER modify or reset kshBalance for existing accounts.
     const existingData = userSnap.data();
     const needsBackfill =
       existingData.kycStatus === undefined ||
@@ -113,11 +118,34 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
       if (isSuperAdminEmail && existingData.role !== 'admin') {
         backfillPayload.role = 'admin';
       }
+      assertExistingAccountProtected(true, backfillPayload);
       try {
         await updateDoc(userRef, backfillPayload);
       } catch (err) {
         console.warn('User profile backfill notice:', err);
       }
+    }
+  }
+
+  // Record system wallet initialization change once in immutable adminAuditLogs
+  if (effectiveIsAdmin && firebaseUser.emailVerified) {
+    try {
+      const policyLogRef = doc(db, 'adminAuditLogs', WALLET_INIT_AUDIT_LOG_ID);
+      const policyLogSnap = await getDoc(policyLogRef);
+      if (!policyLogSnap.exists()) {
+        await setDoc(policyLogRef, {
+          id: WALLET_INIT_AUDIT_LOG_ID,
+          adminUid: uid,
+          adminEmail: (firebaseUser.email || PRIMARY_ADMIN_EMAIL).slice(0, 160),
+          action: 'WALLET_DEFAULT_INIT_UPDATED',
+          targetType: 'platform',
+          targetId: 'users-default-wallet',
+          details: buildWalletInitAuditDetails(),
+          createdAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      console.warn('Wallet policy audit log notice:', err);
     }
   }
 
@@ -232,8 +260,8 @@ export async function bootstrapUserAndExchange(firebaseUser: User): Promise<User
     role: effectiveIsAdmin ? 'admin' : (data.role as 'trader' | 'admin') || 'trader',
     kycStatus: (data.kycStatus as UserAccount['kycStatus']) || 'verified',
     isFrozen: Boolean(data.isFrozen ?? false),
-    kshBalance: Number(data.kshBalance ?? 100_000),
-    starterClaimed: Boolean(data.starterClaimed ?? true),
+    kshBalance: Number(data.kshBalance ?? INITIAL_NEW_ACCOUNT_KSH_BALANCE),
+    starterClaimed: Boolean(data.starterClaimed ?? false),
     createdAt: tsToIso(data.createdAt),
     updatedAt: tsToIso(data.updatedAt),
   };
@@ -270,7 +298,7 @@ export async function claimIncomingWalletTransfer(
     };
     if (uData.kycStatus === undefined) userUpdates.kycStatus = 'verified';
     if (uData.isFrozen === undefined) userUpdates.isFrozen = false;
-    if (uData.starterClaimed === undefined) userUpdates.starterClaimed = true;
+    if (uData.starterClaimed === undefined) userUpdates.starterClaimed = false;
 
     tx.update(userRef, userUpdates);
     tx.update(transferRef, {

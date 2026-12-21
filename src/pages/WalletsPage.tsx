@@ -207,8 +207,17 @@ export function WalletsPage() {
             </div>
 
             {account.kshBalance <= 0 && (
-              <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded p-2.5">
-                Main Wallet balance is zero. Outgoing transfers are blocked until funded via FloatLink Escrow.
+              <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded p-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Main Wallet balance is KSH 0.00. Deposit via FloatLink Escrow or receive a P2P transfer to begin trading.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActivePage('escrow')}
+                  className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded text-[11px] transition-colors whitespace-nowrap"
+                >
+                  Deposit Funds
+                </button>
               </div>
             )}
 

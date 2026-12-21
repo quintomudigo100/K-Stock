@@ -527,7 +527,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             };
             if (sData.kycStatus === undefined) senderUpdates.kycStatus = 'verified';
             if (sData.isFrozen === undefined) senderUpdates.isFrozen = false;
-            if (sData.starterClaimed === undefined) senderUpdates.starterClaimed = true;
+            if (sData.starterClaimed === undefined) senderUpdates.starterClaimed = false;
 
             const transferRef = doc(db, 'walletTransfers', transferId);
             const senderEmail = String(sData.email ?? prevAccount.email).slice(0, 160);
@@ -549,7 +549,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
               };
               if (rData.kycStatus === undefined) recipientUpdates.kycStatus = 'verified';
               if (rData.isFrozen === undefined) recipientUpdates.isFrozen = false;
-              if (rData.starterClaimed === undefined) recipientUpdates.starterClaimed = true;
+              if (rData.starterClaimed === undefined) recipientUpdates.starterClaimed = false;
 
               tx.update(senderRef, senderUpdates);
               tx.update(recipientRef, recipientUpdates);
