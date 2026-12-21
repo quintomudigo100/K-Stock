@@ -22,6 +22,11 @@ import { tradingEventBus } from '../engines/tradingEventBus';
 import { enqueueWalletTransferJob, startWalletTransferActor } from '../engines/walletTransferWorkflow';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  allocateLiquidityShares,
+  CREATOR_LOCK_REJECTION_MESSAGE,
+  resolveShareLockBreakdown,
+} from '../utils/shareLocks';
+import {
   BLUEPRINT_CONSTRAINTS,
   PRIMARY_ADMIN_EMAIL,
   type AdminAuditLog,
@@ -946,10 +951,12 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      // Allocate only remaining creator reserve shares (Total Supply - Initial Supply) to creator wallet
+      // Allocate remaining creator reserve shares (Total Supply - Initial Supply) as PERMANENTLY LOCKED (not sellable)
       if (existingHolding) {
         batch.update(doc(db, 'users', uid, 'holdings', symbol), {
-          quantity: Number(new Decimal(existingHolding.quantity).plus(creatorReservedSupply).toFixed(6)),
+          quantity: creatorReservedSupply,
+          lockedCreatorShares: creatorReservedSupply,
+          sellableShares: 0,
           avgCostKsh: initialPrice,
           updatedAt: serverTimestamp(),
         });
@@ -958,6 +965,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           symbol,
           ownerUid: uid,
           quantity: creatorReservedSupply,
+          lockedCreatorShares: creatorReservedSupply,
+          sellableShares: 0,
           avgCostKsh: initialPrice,
           unclaimedDividendsKsh: 0,
           lastDividendClaimAt: Timestamp.now(),
@@ -977,8 +986,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     set({ activePage: 'dashboard', editingShareSymbol: null });
     pushToast({
       type: 'info',
-      title: `${symbol} Submitted with AMM Backing`,
-      message: `Locked KSH ${ammLiquidityAmount.toLocaleString()} for ${initialSupply.toLocaleString()} initial AMM shares and allocated ${creatorReservedSupply.toLocaleString()} reserve shares to your wallet. Pending Admin Approval.`,
+      title: `${symbol} Submitted with Locked Creator Reserve`,
+      message: `Locked KSH ${ammLiquidityAmount.toLocaleString()} for ${initialSupply.toLocaleString()} initial AMM shares. Remaining ${creatorReservedSupply.toLocaleString()} creator shares are permanently locked (liquidity only, not sellable). Pending Admin Approval.`,
     });
     return true;
   },
@@ -1061,6 +1070,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       if (existingHolding) {
         batch.update(doc(db, 'users', uid, 'holdings', symbol), {
           quantity: creatorReservedSupply,
+          lockedCreatorShares: creatorReservedSupply,
+          sellableShares: 0,
           avgCostKsh: initialPrice,
           updatedAt: serverTimestamp(),
         });
@@ -1069,6 +1080,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           symbol,
           ownerUid: uid,
           quantity: creatorReservedSupply,
+          lockedCreatorShares: creatorReservedSupply,
+          sellableShares: 0,
           avgCostKsh: initialPrice,
           unclaimedDividendsKsh: 0,
           lastDividendClaimAt: Timestamp.now(),
@@ -1112,16 +1125,23 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     }
 
     const uid = auth.currentUser.uid;
+    const lockInfo = resolveShareLockBreakdown({ holding, company: comp, userUid: uid });
+    const alloc = allocateLiquidityShares(
+      lockInfo.lockedCreatorShares,
+      lockInfo.sellableShares,
+      shareAmount,
+    );
     const existingPool = pools.find((p) => p.symbol === symbol);
     const nextPoolCalc = computeAddLiquidity(existingPool, shareAmount, kshAmount);
     const newKshBal = Number(new Decimal(account.kshBalance).minus(kshAmount).toFixed(2));
-    const newShareBal = Number(new Decimal(holding.quantity).minus(shareAmount).toFixed(6));
 
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'users', uid), { kshBalance: newKshBal, updatedAt: serverTimestamp() });
       batch.update(doc(db, 'users', uid, 'holdings', symbol), {
-        quantity: newShareBal,
+        quantity: alloc.nextTotal,
+        lockedCreatorShares: alloc.nextLocked,
+        sellableShares: alloc.nextSellable,
         updatedAt: serverTimestamp(),
       });
       if (existingPool) {
@@ -1148,19 +1168,18 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
-      const isCreatorDeposit = comp.creatorUid === uid && comp.creatorReservedSupply > 0;
       const companyUpdates: Record<string, unknown> = {
         currentPrice: nextPoolCalc.spotPrice,
         updatedAt: serverTimestamp(),
       };
-      if (isCreatorDeposit) {
+      if (comp.creatorUid === uid && alloc.fromLocked > 0) {
         const nextCirculating = Math.min(
           comp.totalSupply,
-          Number(new Decimal(comp.circulatingSupply).plus(shareAmount).toFixed(6)),
+          new Decimal(comp.circulatingSupply).plus(alloc.fromLocked).toDecimalPlaces(8).toNumber(),
         );
         const nextReserved = Math.max(
           0,
-          Number(new Decimal(comp.totalSupply).minus(nextCirculating).toFixed(6)),
+          new Decimal(comp.creatorReservedSupply).minus(alloc.fromLocked).toDecimalPlaces(8).toNumber(),
         );
         companyUpdates.circulatingSupply = nextCirculating;
         companyUpdates.creatorReservedSupply = nextReserved;
@@ -1217,28 +1236,38 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       return false;
     }
 
+    const uid = auth.currentUser.uid;
     const holding = holdings.find((h) => h.symbol === symbol);
+    const lockInfo = resolveShareLockBreakdown({ holding, company, userUid: uid });
+
     if (direction === 'ksh_to_shares') {
       if (account.kshBalance <= 0 || account.kshBalance < amountIn) {
         pushToast({ type: 'error', title: 'Insufficient KSH Balance', message: 'Main Wallet KSH balance is insufficient.' });
         return false;
       }
-    } else if (!holding || holding.quantity < amountIn) {
-      pushToast({ type: 'error', title: 'Insufficient Shares', message: `Not enough ${symbol} shares to swap.` });
+    } else if (lockInfo.lockedCreatorShares > 0 && amountIn > lockInfo.sellableShares + 1e-9) {
+      pushToast({
+        type: 'error',
+        title: 'Locked Creator Shares',
+        message: CREATOR_LOCK_REJECTION_MESSAGE,
+      });
+      return false;
+    } else if (!holding || lockInfo.sellableShares < amountIn - 1e-9) {
+      pushToast({ type: 'error', title: 'Insufficient Sellable Shares', message: `Not enough sellable ${symbol} shares to swap.` });
       return false;
     }
 
-    const uid = auth.currentUser.uid;
     const nextKshBal =
       direction === 'ksh_to_shares'
         ? Number(new Decimal(account.kshBalance).minus(amountIn).toFixed(2))
         : Number(new Decimal(account.kshBalance).plus(quote.outputAmount).toFixed(2));
 
-    const prevQty = holding?.quantity ?? 0;
-    const nextShareQty =
+    const nextLockedShares = lockInfo.lockedCreatorShares;
+    const nextSellableShares =
       direction === 'ksh_to_shares'
-        ? Number(new Decimal(prevQty).plus(quote.outputAmount).toFixed(6))
-        : Number(new Decimal(prevQty).minus(amountIn).toFixed(6));
+        ? new Decimal(lockInfo.sellableShares).plus(quote.outputAmount).toDecimalPlaces(8).toNumber()
+        : Math.max(0, new Decimal(lockInfo.sellableShares).minus(amountIn).toDecimalPlaces(8).toNumber());
+    const nextShareQty = new Decimal(nextLockedShares).plus(nextSellableShares).toDecimalPlaces(8).toNumber();
 
     const tradeVolumeKsh = direction === 'ksh_to_shares' ? amountIn : quote.outputAmount;
     const tradeId = `trd-${uuidv4().slice(0, 12)}`;
@@ -1251,6 +1280,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       if (holding) {
         batch.update(holdRef, {
           quantity: nextShareQty,
+          lockedCreatorShares: nextLockedShares,
+          sellableShares: nextSellableShares,
           unclaimedDividendsKsh: Number((holding.unclaimedDividendsKsh + nextDividendShare).toFixed(4)),
           updatedAt: serverTimestamp(),
         });
@@ -1259,6 +1290,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           symbol,
           ownerUid: uid,
           quantity: nextShareQty,
+          lockedCreatorShares: 0,
+          sellableShares: nextSellableShares,
           avgCostKsh: quote.effectivePrice,
           unclaimedDividendsKsh: nextDividendShare,
           lastDividendClaimAt: Timestamp.fromMillis(Date.now() - BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS),
@@ -1482,6 +1515,12 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
 
       const requiredKsh = new Decimal(effectiveOrderPrice).mul(quantity);
       const holding = holdings.find((h) => h.symbol === symbol);
+      const lockInfo = resolveShareLockBreakdown({
+        holding,
+        company,
+        userUid: auth.currentUser.uid,
+        orders,
+      });
 
       if (side === 'buy') {
         if (account.kshBalance <= 0 || requiredKsh.gt(account.kshBalance)) {
@@ -1495,14 +1534,24 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           });
           return false;
         }
-      } else if (!holding || holding.quantity <= 0 || holding.quantity < quantity) {
-        actor.send({ type: 'FAIL', error: `Insufficient ${symbol} shares.` });
+      } else if (lockInfo.lockedCreatorShares > 0 && quantity > lockInfo.sellableShares + 1e-9) {
+        actor.send({ type: 'FAIL', error: CREATOR_LOCK_REJECTION_MESSAGE });
         actor.send({ type: 'DO_ROLLBACK' });
         syncLifecycle();
         pushToast({
           type: 'error',
-          title: 'Insufficient Shares',
-          message: `You hold ${holding?.quantity ?? 0} ${symbol} shares.`,
+          title: 'Creator Shares Locked',
+          message: CREATOR_LOCK_REJECTION_MESSAGE,
+        });
+        return false;
+      } else if (!holding || lockInfo.sellableShares <= 0 || lockInfo.sellableShares < quantity - 1e-9) {
+        actor.send({ type: 'FAIL', error: `Insufficient sellable ${symbol} shares.` });
+        actor.send({ type: 'DO_ROLLBACK' });
+        syncLifecycle();
+        pushToast({
+          type: 'error',
+          title: 'Insufficient Sellable Shares',
+          message: `You have ${lockInfo.sellableShares.toLocaleString()} sellable ${symbol} shares.`,
         });
         return false;
       }
@@ -1571,15 +1620,27 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       const safeKshBal = Math.max(0, nextKshBal);
 
       const prevShares = holding?.quantity ?? 0;
-      const nextShares = new Decimal(prevShares).plus(match.takerShareDelta).toDecimalPlaces(8).toNumber();
-      if (nextShares < -1e-8) {
-        actor.send({ type: 'FAIL', error: 'Settlement would cause negative share balance.' });
+      const nextLockedShares = lockInfo.lockedCreatorShares;
+      const nextSellableSharesRaw = new Decimal(lockInfo.sellableShares)
+        .plus(match.takerShareDelta)
+        .toDecimalPlaces(8)
+        .toNumber();
+      if (nextSellableSharesRaw < -1e-8) {
+        actor.send({ type: 'FAIL', error: CREATOR_LOCK_REJECTION_MESSAGE });
         actor.send({ type: 'DO_ROLLBACK' });
         syncLifecycle();
-        pushToast({ type: 'error', title: 'Insufficient Shares', message: 'Share balance check failed during settlement.' });
+        pushToast({
+          type: 'error',
+          title: 'Creator Shares Locked',
+          message: lockInfo.lockedCreatorShares > 0 ? CREATOR_LOCK_REJECTION_MESSAGE : 'Share balance check failed during settlement.',
+        });
         return false;
       }
-      const safeNextShares = Math.max(0, nextShares);
+      const safeNextSellableShares = Math.max(0, nextSellableSharesRaw);
+      const safeNextShares = new Decimal(nextLockedShares)
+        .plus(safeNextSellableShares)
+        .toDecimalPlaces(8)
+        .toNumber();
 
       const avgExecPrice =
         filledQty > 0
@@ -1649,6 +1710,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       if (existingHoldingSnap.exists()) {
         batch.update(holdRef, {
           quantity: safeNextShares,
+          lockedCreatorShares: nextLockedShares,
+          sellableShares: safeNextSellableShares,
           avgCostKsh: nextAvgCost,
           updatedAt: serverTimestamp(),
         });
@@ -1657,6 +1720,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           symbol,
           ownerUid: uid,
           quantity: safeNextShares,
+          lockedCreatorShares: 0,
+          sellableShares: safeNextSellableShares,
           avgCostKsh: nextAvgCost,
           unclaimedDividendsKsh: 0,
           lastDividendClaimAt: Timestamp.fromMillis(Date.now() - BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS),
@@ -1768,7 +1833,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       const updatedHoldings: ShareHolding[] = holding
         ? holdings.map((h) =>
             h.symbol === symbol
-              ? { ...h, quantity: safeNextShares, avgCostKsh: nextAvgCost, updatedAt: nowIso }
+              ? {
+                  ...h,
+                  quantity: safeNextShares,
+                  lockedCreatorShares: nextLockedShares,
+                  sellableShares: safeNextSellableShares,
+                  avgCostKsh: nextAvgCost,
+                  updatedAt: nowIso,
+                }
               : h,
           )
         : [
@@ -1777,6 +1849,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
               symbol,
               ownerUid: uid,
               quantity: safeNextShares,
+              lockedCreatorShares: 0,
+              sellableShares: safeNextSellableShares,
               avgCostKsh: nextAvgCost,
               unclaimedDividendsKsh: 0,
               lastDividendClaimAt: nowIso,
@@ -2083,7 +2157,18 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
     const refundShares = order.side === 'sell' ? remainingQty : 0;
     const nextKsh = new Decimal(account.kshBalance).plus(refundKsh).toDecimalPlaces(8).toNumber();
     const holding = holdings.find((h) => h.symbol === order.symbol);
-    const nextShares = new Decimal(holding?.quantity ?? 0).plus(refundShares).toDecimalPlaces(8).toNumber();
+    const anyCompany = companies.find((c) => c.symbol === order.symbol);
+    const cancelLockInfo = resolveShareLockBreakdown({
+      holding,
+      company: anyCompany,
+      userUid: uid,
+    });
+    const nextLocked = cancelLockInfo.lockedCreatorShares;
+    const nextSellable = new Decimal(cancelLockInfo.sellableShares)
+      .plus(refundShares)
+      .toDecimalPlaces(8)
+      .toNumber();
+    const nextShares = new Decimal(nextLocked).plus(nextSellable).toDecimalPlaces(8).toNumber();
     const nextOrders = orders.map((o) => (o.id === orderId ? { ...o, status: 'Cancelled' as const } : o));
     const company = companies.find((c) => c.symbol === order.symbol && c.approvalStatus === 'approved');
     const pool = pools.find((p) => p.symbol === order.symbol);
@@ -2103,6 +2188,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         if (holdSnap.exists()) {
           batch.update(holdRef, {
             quantity: nextShares,
+            lockedCreatorShares: nextLocked,
+            sellableShares: nextSellable,
             updatedAt: serverTimestamp(),
           });
         } else {
@@ -2110,6 +2197,8 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             symbol: order.symbol,
             ownerUid: uid,
             quantity: nextShares,
+            lockedCreatorShares: 0,
+            sellableShares: nextSellable,
             avgCostKsh: order.price,
             unclaimedDividendsKsh: 0,
             lastDividendClaimAt: Timestamp.now(),
@@ -2139,13 +2228,25 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         holdings:
           refundShares > 0
             ? holding
-              ? holdings.map((h) => (h.symbol === order.symbol ? { ...h, quantity: nextShares, updatedAt: nowIso } : h))
+              ? holdings.map((h) =>
+                  h.symbol === order.symbol
+                    ? {
+                        ...h,
+                        quantity: nextShares,
+                        lockedCreatorShares: nextLocked,
+                        sellableShares: nextSellable,
+                        updatedAt: nowIso,
+                      }
+                    : h,
+                )
               : [
                   ...holdings,
                   {
                     symbol: order.symbol,
                     ownerUid: uid,
                     quantity: nextShares,
+                    lockedCreatorShares: 0,
+                    sellableShares: nextSellable,
                     avgCostKsh: order.price,
                     unclaimedDividendsKsh: 0,
                     lastDividendClaimAt: nowIso,

@@ -2,14 +2,17 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Lock,
   RotateCcw,
   Send,
+  ShieldCheck,
 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { CompanyAvatar } from '../components/CompanyAvatar';
 import { useExchangeStore } from '../store/useExchangeStore';
 import type { WalletTransferStatus } from '../types/exchange';
 import { formatKsh, formatPct } from '../utils/formatters';
+import { resolveShareLockBreakdown } from '../utils/shareLocks';
 
 function getTransferBadgeStyle(status: WalletTransferStatus): string {
   switch (status) {
@@ -32,6 +35,7 @@ export function WalletsPage() {
     account,
     holdings,
     companies,
+    orders,
     walletTransfers,
     pendingTransferCount,
     lastTransferLifecycle,
@@ -56,9 +60,30 @@ export function WalletsPage() {
         const costBasis = h.quantity * h.avgCostKsh;
         const pnlKsh = marketValue - costBasis;
         const pnlPct = costBasis > 0 ? (pnlKsh / costBasis) * 100 : 0;
-        return { holding: h, company, price, marketValue, pnlKsh, pnlPct };
+        const lockInfo = resolveShareLockBreakdown({
+          holding: h,
+          company,
+          userUid: account.uid,
+          orders,
+        });
+        return { holding: h, company, price, marketValue, pnlKsh, pnlPct, lockInfo };
       });
-  }, [holdings, companies]);
+  }, [holdings, companies, account.uid, orders]);
+
+  const creatorPositions = useMemo(() => {
+    return companies
+      .filter((c) => c.creatorUid === account.uid)
+      .map((company) => {
+        const holding = holdings.find((h) => h.symbol === company.symbol);
+        const lockInfo = resolveShareLockBreakdown({
+          holding,
+          company,
+          userUid: account.uid,
+          orders,
+        });
+        return { company, holding, lockInfo };
+      });
+  }, [companies, holdings, account.uid, orders]);
 
   const totalShareValue = useMemo(
     () => portfolioRows.reduce((sum, r) => sum + r.marketValue, 0),
@@ -241,22 +266,23 @@ export function WalletsPage() {
               <thead>
                 <tr className="text-slate-400 border-b border-[#1E2633] bg-[#0D1117]">
                   <th className="py-3 px-4 text-left font-medium">Stock</th>
-                  <th className="py-3 px-4 text-right font-medium">Quantity</th>
-                  <th className="py-3 px-4 text-right font-medium">Avg Cost</th>
-                  <th className="py-3 px-4 text-right font-medium">Current Value</th>
-                  <th className="py-3 px-4 text-right font-medium">Unrealized PnL</th>
+                  <th className="py-3 px-3 text-right font-medium">Total Owned</th>
+                  <th className="py-3 px-3 text-right font-medium">Locked</th>
+                  <th className="py-3 px-3 text-right font-medium">Sellable</th>
+                  <th className="py-3 px-3 text-right font-medium">Current Value</th>
+                  <th className="py-3 px-3 text-right font-medium">Unrealized PnL</th>
                   <th className="py-3 px-4 text-right font-medium">Trade</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E2633] font-mono tabular-nums">
                 {portfolioRows.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-500 font-sans">
+                    <td colSpan={7} className="py-10 text-center text-slate-500 font-sans">
                       No shares held yet. Buy shares in Spot Terminal or Swap KSH for company equity.
                     </td>
                   </tr>
                 ) : (
-                  portfolioRows.map(({ holding, company, marketValue, pnlKsh, pnlPct }) => {
+                  portfolioRows.map(({ holding, company, marketValue, pnlKsh, pnlPct, lockInfo }) => {
                     const isApproved = company?.approvalStatus === 'approved';
                     return (
                       <tr key={holding.symbol} className="hover:bg-[#161D27]">
@@ -277,10 +303,24 @@ export function WalletsPage() {
                             </div>
                           </div>
                         </td>
-                        <td className="py-3 px-4 text-right text-slate-200">{holding.quantity.toLocaleString()}</td>
-                        <td className="py-3 px-4 text-right text-slate-400">{formatKsh(holding.avgCostKsh)}</td>
-                        <td className="py-3 px-4 text-right text-white font-semibold">{formatKsh(marketValue)}</td>
-                        <td className={`py-3 px-4 text-right ${pnlKsh >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        <td className="py-3 px-3 text-right text-slate-200">
+                          {lockInfo.totalOwned.toLocaleString()}
+                        </td>
+                        <td className="py-3 px-3 text-right text-amber-400">
+                          {lockInfo.lockedCreatorShares > 0 ? (
+                            <span className="inline-flex items-center gap-1 justify-end">
+                              <Lock className="w-3 h-3 shrink-0" />
+                              {lockInfo.lockedCreatorShares.toLocaleString()}
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">0</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right text-emerald-400 font-semibold">
+                          {lockInfo.sellableShares.toLocaleString()}
+                        </td>
+                        <td className="py-3 px-3 text-right text-white font-semibold">{formatKsh(marketValue)}</td>
+                        <td className={`py-3 px-3 text-right ${pnlKsh >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {pnlKsh >= 0 ? '+' : ''}
                           {formatKsh(pnlKsh)} ({formatPct(pnlPct)})
                         </td>
@@ -306,6 +346,130 @@ export function WalletsPage() {
           </div>
         </div>
       </div>
+
+      {/* Creator Anti-Dumping Share Lock Dashboard */}
+      {creatorPositions.length > 0 && (
+        <div className="bg-[#11161F] border border-amber-500/30 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-base font-semibold text-white">
+                  Creator Share Lock & Anti-Dumping Balances
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Remaining creator-reserved shares are permanently locked for liquidity only and cannot be sold. Only shares purchased from the market are eligible for sale.
+                </p>
+              </div>
+            </div>
+            <span className="px-2 py-1 text-[11px] font-mono bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded whitespace-nowrap">
+              {creatorPositions.length} created {creatorPositions.length === 1 ? 'stock' : 'stocks'}
+            </span>
+          </div>
+
+          <div className="space-y-4">
+            {creatorPositions.map(({ company, lockInfo }) => (
+              <div
+                key={company.symbol}
+                className="bg-[#0B0F15] border border-[#1E2633] rounded-lg p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <CompanyAvatar
+                      symbol={company.symbol}
+                      name={company.name}
+                      logoUrl={company.logoUrl}
+                      size="sm"
+                    />
+                    <div>
+                      <div className="text-sm font-semibold text-white">
+                        {company.name}{' '}
+                        <span className="font-mono text-xs text-amber-400 ml-1">{company.symbol}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-mono">
+                        Status: {company.approvalStatus.toUpperCase()} · Total Supply:{' '}
+                        {company.totalSupply.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={company.approvalStatus !== 'approved'}
+                      onClick={() => {
+                        setSelectedSymbol(company.symbol);
+                        setActivePage('liquidity');
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 rounded transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Add Liquidity
+                    </button>
+                    <button
+                      type="button"
+                      disabled={company.approvalStatus !== 'approved'}
+                      onClick={() => {
+                        setSelectedSymbol(company.symbol);
+                        setActivePage('trade');
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium bg-[#161D27] hover:bg-[#1E2633] border border-[#232B38] text-slate-200 rounded transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Spot Terminal
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
+                  <div className="bg-[#11161F] border border-[#1E2633] rounded p-2.5">
+                    <div className="text-[10px] font-sans text-slate-400">Total Shares Owned</div>
+                    <div className="text-sm font-bold text-white mt-1">
+                      {lockInfo.totalOwned.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="bg-[#11161F] border border-amber-500/25 rounded p-2.5">
+                    <div className="text-[10px] font-sans text-amber-400 flex items-center gap-1">
+                      <Lock className="w-3 h-3 shrink-0" />
+                      Locked Creator Shares
+                    </div>
+                    <div className="text-sm font-bold text-amber-300 mt-1">
+                      {lockInfo.lockedCreatorShares.toLocaleString()}
+                    </div>
+                    <div className="text-[10px] font-sans text-slate-500 mt-0.5">Not Sellable</div>
+                  </div>
+                  <div className="bg-[#11161F] border border-emerald-500/25 rounded p-2.5">
+                    <div className="text-[10px] font-sans text-emerald-400">Sellable Shares</div>
+                    <div className="text-sm font-bold text-emerald-400 mt-1">
+                      {lockInfo.sellableShares.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="bg-[#11161F] border border-[#1E2633] rounded p-2.5">
+                    <div className="text-[10px] font-sans text-slate-400">Reserved for Liquidity</div>
+                    <div className="text-sm font-bold text-slate-200 mt-1">
+                      {lockInfo.reservedForLiquidity.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="bg-[#11161F] border border-[#1E2633] rounded p-2.5">
+                    <div className="text-[10px] font-sans text-slate-400">Market-Purchased</div>
+                    <div className="text-sm font-bold text-sky-400 mt-1">
+                      {lockInfo.marketPurchasedShares.toLocaleString()}
+                    </div>
+                    {lockInfo.openSellOrderEscrow > 0 && (
+                      <div className="text-[10px] font-sans text-slate-500 mt-0.5">
+                        {lockInfo.openSellOrderEscrow.toLocaleString()} in open orders
+                      </div>
+                    )}
+                  </div>
+                  <div className="bg-[#11161F] border border-emerald-500/35 rounded p-2.5">
+                    <div className="text-[10px] font-sans text-emerald-300">Max Available for Sale</div>
+                    <div className="text-sm font-bold text-emerald-300 mt-1">
+                      {lockInfo.maxSellable.toLocaleString()}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* P2P Wallet Transfer Ledger & Live Sync Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

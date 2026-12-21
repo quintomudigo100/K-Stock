@@ -1,15 +1,17 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownUp, ArrowLeftRight } from 'lucide-react';
+import { AlertTriangle, ArrowDownUp, ArrowLeftRight, Lock } from 'lucide-react';
 import { CompanyAvatar } from '../components/CompanyAvatar';
 import { quoteAmmSwap } from '../engines/ammEngine';
 import { useExchangeStore } from '../store/useExchangeStore';
 import { formatKsh } from '../utils/formatters';
+import { CREATOR_LOCK_REJECTION_MESSAGE, resolveShareLockBreakdown } from '../utils/shareLocks';
 
 export function SwapPage() {
   const {
     account,
     companies,
     holdings,
+    orders,
     pools,
     feeConfig,
     selectedSymbol,
@@ -39,15 +41,35 @@ export function SwapPage() {
     () => holdings.find((h) => h.symbol === company?.symbol),
     [holdings, company],
   );
+  const lockInfo = useMemo(
+    () =>
+      resolveShareLockBreakdown({
+        holding,
+        company,
+        userUid: account.uid,
+        orders,
+      }),
+    [holding, company, account.uid, orders],
+  );
 
   const numericAmount = Number(amountIn) || 0;
+  const attemptsLockedSwap =
+    direction === 'shares_to_ksh' &&
+    numericAmount > 0 &&
+    lockInfo.lockedCreatorShares > 0 &&
+    numericAmount > lockInfo.maxSellable + 1e-9;
+  const exceedsSellable =
+    direction === 'shares_to_ksh' &&
+    numericAmount > 0 &&
+    numericAmount > lockInfo.maxSellable + 1e-9;
+
   const quote = useMemo(
     () => (pool ? quoteAmmSwap(pool, direction, numericAmount, feeConfig.swapFeeRate) : null),
     [pool, direction, numericAmount, feeConfig.swapFeeRate],
   );
 
   const handleSwap = async () => {
-    if (!company || swapping || !quote) return;
+    if (!company || swapping || !quote || exceedsSellable) return;
     setSwapping(true);
     try {
       await executeAmmSwap(company.symbol, direction, numericAmount);
@@ -130,13 +152,25 @@ export function SwapPage() {
 
         {/* Input Box */}
         <div className="bg-[#0B0F15] border border-[#1E2633] rounded-md p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <span>You Pay ({direction === 'ksh_to_shares' ? 'KSH' : `${company.symbol} Shares`})</span>
             <span className="font-mono">
-              Balance:{' '}
-              {direction === 'ksh_to_shares'
-                ? formatKsh(account.kshBalance)
-                : `${(holding?.quantity ?? 0).toLocaleString()} ${company.symbol}`}
+              {direction === 'ksh_to_shares' ? (
+                <>Balance: {formatKsh(account.kshBalance)}</>
+              ) : (
+                <>
+                  Sellable:{' '}
+                  <span className="text-emerald-400 font-semibold">
+                    {lockInfo.maxSellable.toLocaleString()} {company.symbol}
+                  </span>
+                  {lockInfo.lockedCreatorShares > 0 && (
+                    <span className="text-amber-400 ml-2 inline-flex items-center gap-0.5">
+                      <Lock className="w-3 h-3" />
+                      {lockInfo.lockedCreatorShares.toLocaleString()} locked
+                    </span>
+                  )}
+                </>
+              )}
             </span>
           </div>
           <input
@@ -190,6 +224,17 @@ export function SwapPage() {
           </div>
         )}
 
+        {exceedsSellable && (
+          <div className="flex items-start gap-2 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/35 rounded p-3">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>
+              {attemptsLockedSwap
+                ? CREATOR_LOCK_REJECTION_MESSAGE
+                : `Insufficient sellable balance. Maximum available to swap: ${lockInfo.maxSellable.toLocaleString()} ${company.symbol}.`}
+            </span>
+          </div>
+        )}
+
         {!pool && (
           <div className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded p-3">
             No locked liquidity pool exists yet for {company.symbol}. Create one in the Liquidity Pools page first.
@@ -198,15 +243,19 @@ export function SwapPage() {
 
         <button
           type="button"
-          disabled={!quote || swapping}
+          disabled={!quote || swapping || exceedsSellable}
           onClick={handleSwap}
           className="w-full py-3 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm rounded-md transition-colors disabled:opacity-50"
         >
           {swapping
             ? 'Settling AMM Swap...'
-            : direction === 'ksh_to_shares'
-              ? `Swap KSH for ${company.symbol}`
-              : `Swap ${company.symbol} for KSH`}
+            : attemptsLockedSwap
+              ? 'Locked Creator Shares (Not Sellable)'
+              : exceedsSellable
+                ? `Exceeds Sellable ${company.symbol}`
+                : direction === 'ksh_to_shares'
+                  ? `Swap KSH for ${company.symbol}`
+                  : `Swap ${company.symbol} for KSH`}
         </button>
       </div>
     </div>

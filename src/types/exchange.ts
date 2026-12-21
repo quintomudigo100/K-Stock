@@ -57,6 +57,8 @@ export interface ShareHolding {
   symbol: string;
   ownerUid: string;
   quantity: number;
+  lockedCreatorShares?: number;
+  sellableShares?: number;
   avgCostKsh: number;
   unclaimedDividendsKsh: number;
   lastDividendClaimAt: string;

@@ -20,18 +20,20 @@
     },
     "ShareHolding": {
       "title": "ShareHolding",
-      "description": "User shareholding wallet position for an approved company ticker.",
+      "description": "User shareholding wallet position separating permanently locked creator-reserved shares from sellable market-purchased shares.",
       "type": "object",
       "properties": {
         "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "quantity": { "type": "number" },
+        "lockedCreatorShares": { "type": "number" },
+        "sellableShares": { "type": "number" },
         "avgCostKsh": { "type": "number" },
         "unclaimedDividendsKsh": { "type": "number" },
         "lastDividendClaimAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["symbol", "ownerUid", "quantity", "avgCostKsh", "unclaimedDividendsKsh", "lastDividendClaimAt", "updatedAt"]
+      "required": ["symbol", "ownerUid", "quantity", "lockedCreatorShares", "sellableShares", "avgCostKsh", "unclaimedDividendsKsh", "lastDividendClaimAt", "updatedAt"]
     },
     "CompanyStock": {
       "title": "CompanyStock",

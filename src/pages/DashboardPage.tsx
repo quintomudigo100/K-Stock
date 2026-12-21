@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Clock,
   Edit3,
+  Lock,
   MessageSquareWarning,
   XCircle,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import { HERO_NAIROBI_IMAGE } from '../data/seedMarket';
 import { useExchangeStore } from '../store/useExchangeStore';
 import type { DisputeTicket } from '../types/exchange';
 import { formatCompactKsh, formatKsh, formatPct } from '../utils/formatters';
+import { resolveShareLockBreakdown } from '../utils/shareLocks';
 
 export function DashboardPage() {
   const {
@@ -304,7 +306,14 @@ export function DashboardPage() {
             </div>
           ) : (
             <div className="divide-y divide-[#1E2633]">
-              {mySubmissions.map((comp) => (
+              {mySubmissions.map((comp) => {
+                const hold = holdings.find((h) => h.symbol === comp.symbol);
+                const lockInfo = resolveShareLockBreakdown({
+                  holding: hold,
+                  company: comp,
+                  userUid: account.uid,
+                });
+                return (
                 <div key={comp.symbol} className="py-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -314,7 +323,16 @@ export function DashboardPage() {
                           {comp.name} <span className="font-mono text-xs text-amber-400 ml-1">{comp.symbol}</span>
                         </div>
                         <div className="text-xs text-slate-500 font-mono tabular-nums">
-                          Reg: {comp.registrationNumber} · Cap: {comp.totalSupply.toLocaleString()} · AMM: {comp.circulatingSupply.toLocaleString()} · Reserve: {comp.creatorReservedSupply.toLocaleString()} @ {formatKsh(comp.currentPrice)}
+                          Reg: {comp.registrationNumber} · Cap: {comp.totalSupply.toLocaleString()} · AMM: {comp.circulatingSupply.toLocaleString()} · @ {formatKsh(comp.currentPrice)}
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                          <span className="text-amber-400 inline-flex items-center gap-1">
+                            <Lock className="w-3 h-3 shrink-0" />
+                            Locked (Liquidity Only): {lockInfo.lockedCreatorShares.toLocaleString()}
+                          </span>
+                          <span className="text-emerald-400">
+                            Sellable (Market): {lockInfo.sellableShares.toLocaleString()}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -362,7 +380,8 @@ export function DashboardPage() {
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

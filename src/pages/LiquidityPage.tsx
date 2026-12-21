@@ -3,6 +3,7 @@ import { Droplets, Lock } from 'lucide-react';
 import { CompanyAvatar } from '../components/CompanyAvatar';
 import { useExchangeStore } from '../store/useExchangeStore';
 import { formatCompactKsh, formatKsh } from '../utils/formatters';
+import { resolveShareLockBreakdown } from '../utils/shareLocks';
 
 export function LiquidityPage() {
   const {
@@ -35,6 +36,15 @@ export function LiquidityPage() {
   const holding = useMemo(
     () => holdings.find((h) => h.symbol === company?.symbol),
     [holdings, company],
+  );
+  const lockInfo = useMemo(
+    () =>
+      resolveShareLockBreakdown({
+        holding,
+        company,
+        userUid: account.uid,
+      }),
+    [holding, company, account.uid],
   );
   const activePool = useMemo(
     () => pools.find((p) => p.symbol === company?.symbol),
@@ -135,9 +145,16 @@ export function LiquidityPage() {
           </div>
 
           <div>
-            <div className="flex justify-between text-xs text-slate-400 mb-1">
+            <div className="flex flex-wrap justify-between gap-1 text-xs text-slate-400 mb-1">
               <span>Share Deposit ({company.symbol})</span>
-              <span className="font-mono">Owned: {(holding?.quantity ?? 0).toLocaleString()}</span>
+              <span className="font-mono">
+                Total: {lockInfo.totalOwned.toLocaleString()}
+                {lockInfo.lockedCreatorShares > 0 && (
+                  <span className="text-amber-400 ml-2">
+                    ({lockInfo.lockedCreatorShares.toLocaleString()} locked)
+                  </span>
+                )}
+              </span>
             </div>
             <input
               type="number"
@@ -151,6 +168,14 @@ export function LiquidityPage() {
               }}
               className="w-full px-3 py-2 bg-[#0B0F15] border border-[#232B38] rounded font-mono text-sm text-white focus:outline-none focus:border-amber-500"
             />
+            {lockInfo.lockedCreatorShares > 0 && (
+              <div className="mt-1.5 text-[11px] text-amber-300/90 flex items-start gap-1.5">
+                <Lock className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Adding liquidity to {company.symbol} uses your locked creator reserve first ({lockInfo.lockedCreatorShares.toLocaleString()} reserved · {lockInfo.sellableShares.toLocaleString()} market-purchased).
+                </span>
+              </div>
+            )}
           </div>
 
           <div>

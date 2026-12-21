@@ -71,14 +71,116 @@ service cloud.firestore {
 
     function isValidShareHolding(data, userId, sym) {
       return data.keys().hasAll(['symbol', 'ownerUid', 'quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt']) &&
-        data.keys().hasOnly(['symbol', 'ownerUid', 'quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt']) &&
+        data.keys().hasOnly(['symbol', 'ownerUid', 'quantity', 'lockedCreatorShares', 'sellableShares', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt']) &&
         isValidSymbol(data.symbol) && data.symbol == sym &&
         isValidId(data.ownerUid) && data.ownerUid == userId &&
         data.quantity is number && data.quantity >= 0 &&
+        (!('lockedCreatorShares' in data) || (data.lockedCreatorShares is number && data.lockedCreatorShares >= 0 && data.lockedCreatorShares <= data.quantity + 0.0001)) &&
+        (!('sellableShares' in data) || (data.sellableShares is number && data.sellableShares >= 0 && data.sellableShares <= data.quantity + 0.0001)) &&
+        (!('lockedCreatorShares' in data) || !('sellableShares' in data) || (data.lockedCreatorShares + data.sellableShares <= data.quantity + 0.0001)) &&
         data.avgCostKsh is number && data.avgCostKsh >= 0 &&
         data.unclaimedDividendsKsh is number && data.unclaimedDividendsKsh >= 0 &&
         data.lastDividendClaimAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    // Creator Share Lock & Anti-Dumping Backend Helpers
+    function effectivePrevLocked(holdingData, userId, sym) {
+      return ('lockedCreatorShares' in holdingData)
+        ? holdingData.lockedCreatorShares
+        : (
+            exists(/databases/$(database)/documents/companies/$(sym)) &&
+            get(/databases/$(database)/documents/companies/$(sym)).data.creatorUid == userId
+              ? (
+                  holdingData.quantity < get(/databases/$(database)/documents/companies/$(sym)).data.get('creatorReservedSupply', 0)
+                    ? holdingData.quantity
+                    : get(/databases/$(database)/documents/companies/$(sym)).data.get('creatorReservedSupply', 0)
+                )
+              : 0
+          );
+    }
+
+    function effectivePrevSellable(holdingData, userId, sym) {
+      return ('sellableShares' in holdingData)
+        ? holdingData.sellableShares
+        : (
+            holdingData.quantity - effectivePrevLocked(holdingData, userId, sym) > 0
+              ? holdingData.quantity - effectivePrevLocked(holdingData, userId, sym)
+              : 0
+          );
+    }
+
+    function canSellShares(userId, sym, qty) {
+      return exists(/databases/$(database)/documents/users/$(userId)/holdings/$(sym)) &&
+        effectivePrevSellable(get(/databases/$(database)/documents/users/$(userId)/holdings/$(sym)).data, userId, sym) >= qty - 0.0001;
+    }
+
+    function isValidCreatorHoldingCreate(data, userId, sym) {
+      return ('lockedCreatorShares' in data) &&
+        ('sellableShares' in data) && (
+          (
+            getAfter(/databases/$(database)/documents/companies/$(sym)).data.creatorUid == userId &&
+            getAfter(/databases/$(database)/documents/companies/$(sym)).data.approvalStatus == 'pending'
+          )
+            ? (
+                data.quantity == getAfter(/databases/$(database)/documents/companies/$(sym)).data.creatorReservedSupply &&
+                data.lockedCreatorShares == data.quantity &&
+                data.sellableShares == 0
+              )
+            : (
+                getAfter(/databases/$(database)/documents/companies/$(sym)).data.creatorUid == userId
+                  ? (data.lockedCreatorShares >= 0 && data.sellableShares <= data.quantity - data.lockedCreatorShares + 0.0001)
+                  : (data.lockedCreatorShares == 0 && data.sellableShares <= data.quantity + 0.0001)
+              )
+        );
+    }
+
+    function isValidLiquidityUnlock(userId, sym, lockedDelta) {
+      return getAfter(/databases/$(database)/documents/companies/$(sym)).data.approvalStatus == 'approved' && (
+        (
+          exists(/databases/$(database)/documents/pools/$(sym)) &&
+          getAfter(/databases/$(database)/documents/pools/$(sym)).data.shareReserve >=
+            get(/databases/$(database)/documents/pools/$(sym)).data.shareReserve + lockedDelta - 0.0001 &&
+          getAfter(/databases/$(database)/documents/pools/$(sym)).data.kshReserve >
+            get(/databases/$(database)/documents/pools/$(sym)).data.kshReserve &&
+          getAfter(/databases/$(database)/documents/pools/$(sym)).data.kInvariant >
+            get(/databases/$(database)/documents/pools/$(sym)).data.kInvariant
+        ) || (
+          !exists(/databases/$(database)/documents/pools/$(sym)) &&
+          existsAfter(/databases/$(database)/documents/pools/$(sym)) &&
+          getAfter(/databases/$(database)/documents/pools/$(sym)).data.shareReserve >= lockedDelta - 0.0001
+        )
+      ) && userId != '';
+    }
+
+    function isValidLockedShareTransition(prevData, nextData, userId, sym) {
+      return nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym)) >= 0 &&
+        nextData.quantity >= nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym)) - 0.0001 &&
+        nextData.get('sellableShares', nextData.quantity - nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym))) >= 0 &&
+        nextData.get('sellableShares', nextData.quantity - nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym))) <=
+          nextData.quantity - nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym)) + 0.0001 && (
+          // Case A: Normal trading, dividends, or buys — locked creator shares NEVER decrease
+          nextData.get('lockedCreatorShares', effectivePrevLocked(prevData, userId, sym)) >=
+            effectivePrevLocked(prevData, userId, sym) - 0.0001 ||
+          // Case B: Resubmitting a declined share (all remaining shares stay locked)
+          (
+            exists(/databases/$(database)/documents/companies/$(sym)) &&
+            get(/databases/$(database)/documents/companies/$(sym)).data.creatorUid == userId &&
+            get(/databases/$(database)/documents/companies/$(sym)).data.approvalStatus == 'declined' &&
+            getAfter(/databases/$(database)/documents/companies/$(sym)).data.approvalStatus == 'pending' &&
+            nextData.get('lockedCreatorShares', 0) == nextData.quantity &&
+            nextData.get('sellableShares', 0) == 0
+          ) ||
+          // Case C: Adding locked creator shares into the SAME stock's AMM liquidity pool (sellableShares may never increase)
+          (
+            nextData.get('sellableShares', 0) <= effectivePrevSellable(prevData, userId, sym) + 0.0001 &&
+            isValidLiquidityUnlock(
+              userId,
+              sym,
+              effectivePrevLocked(prevData, userId, sym) - nextData.get('lockedCreatorShares', 0)
+            )
+          )
+        );
     }
 
     function isValidCompany(data, sym) {
@@ -406,7 +508,7 @@ service cloud.firestore {
         );
       allow delete: if false;
 
-      // Subcollection: Shareholding Wallet
+      // Subcollection: Shareholding Wallet (Enforces permanent creator share lock & anti-dumping invariants)
       match /holdings/{symbol} {
         allow get: if isValidId(userId) && isValidSymbol(symbol) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isAdmin()) && resource.data.ownerUid == userId;
@@ -415,15 +517,17 @@ service cloud.firestore {
           existsAfter(/databases/$(database)/documents/users/$(userId)) &&
           existsAfter(/databases/$(database)/documents/companies/$(symbol)) &&
           isValidShareHolding(incoming(), userId, symbol) &&
+          isValidCreatorHoldingCreate(incoming(), userId, symbol) &&
           incoming().updatedAt == request.time;
         allow update: if isVerified() && isValidId(userId) && isValidSymbol(symbol) &&
           isValidShareHolding(incoming(), userId, symbol) &&
           incoming().ownerUid == existing().ownerUid &&
           incoming().symbol == existing().symbol &&
-          incoming().updatedAt == request.time && (
+          incoming().updatedAt == request.time &&
+          isValidLockedShareTransition(existing(), incoming(), userId, symbol) && (
             isAdmin() || (
               isOwner(userId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'lockedCreatorShares', 'sellableShares', 'avgCostKsh', 'unclaimedDividendsKsh', 'lastDividendClaimAt', 'updatedAt'])
             )
           );
         allow delete: if isAdmin() && isValidId(userId) && isValidSymbol(symbol);
@@ -574,7 +678,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidSymbol(symbol);
     }
 
-    // CLOB Orders (Only on approved companies)
+    // CLOB Orders (Only on approved companies; sell orders strictly validated against sellableShares)
     match /orders/{orderId} {
       allow get: if isSignedIn() && isValidId(orderId);
       allow list: if isSignedIn() && (resource.data.userUid == request.auth.uid || resource.data.status in ['Open', 'Partially Filled'] || isAdmin());
@@ -582,6 +686,7 @@ service cloud.firestore {
         isValidOrder(incoming(), orderId) &&
         get(/databases/$(database)/documents/companies/$(incoming().symbol)).data.approvalStatus == 'approved' &&
         incoming().userUid == request.auth.uid &&
+        (incoming().side != 'sell' || canSellShares(request.auth.uid, incoming().symbol, incoming().quantity)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerified() && isValidId(orderId) &&
@@ -600,7 +705,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Executed Trades
+    // Executed Trades (Seller must have sufficient sellable market-purchased shares)
     match /trades/{tradeId} {
       allow get: if isSignedIn() && isValidId(tradeId);
       allow list: if isSignedIn() && resource.data.totalKsh > 0;
@@ -608,6 +713,7 @@ service cloud.firestore {
         isValidTrade(incoming(), tradeId) &&
         get(/databases/$(database)/documents/companies/$(incoming().symbol)).data.approvalStatus == 'approved' &&
         (incoming().buyerUid == request.auth.uid || incoming().sellerUid == request.auth.uid) &&
+        (incoming().sellerUid != request.auth.uid || canSellShares(request.auth.uid, incoming().symbol, incoming().quantity)) &&
         incoming().createdAt == request.time;
       allow update, delete: if false;
     }

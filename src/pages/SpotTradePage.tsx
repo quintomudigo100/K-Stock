@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   CandlestickChart,
   CheckCircle2,
+  Lock,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -36,6 +37,10 @@ import {
   PRECISION_OPTIONS,
   resolvePrecisionConfig,
 } from '../utils/formatters';
+import {
+  CREATOR_LOCK_REJECTION_MESSAGE,
+  resolveShareLockBreakdown,
+} from '../utils/shareLocks';
 import {
   computeTradingFrame,
   type WorkerComputeResult,
@@ -495,13 +500,25 @@ export function SpotTradePage() {
       : side === 'buy'
         ? orderNotionalKsh
         : Decimal.max(0, orderNotionalDec.minus(estSpreadRevenueKsh)).toDecimalPlaces(8).toNumber();
-  const heldShares = userHolding?.quantity ?? 0;
+  const lockInfo = resolveShareLockBreakdown({
+    holding: userHolding,
+    company,
+    userUid: account.uid,
+    orders,
+  });
+  const heldShares = lockInfo.totalOwned;
+  const maxSellableShares = lockInfo.maxSellable;
+  const attemptsLockedSell =
+    side === 'sell' &&
+    parsedQty > 0 &&
+    lockInfo.lockedCreatorShares > 0 &&
+    parsedQty > maxSellableShares + 1e-9;
   const exceedsBalance =
     parsedQty > 0 &&
     parsedPrice > 0 &&
     (side === 'buy'
       ? orderNotionalKsh > account.kshBalance + 1e-9
-      : parsedQty > heldShares + 1e-9);
+      : parsedQty > maxSellableShares + 1e-9);
   const lastTradedPrice = symbolTrades[0]?.price ?? null;
   const limitCrossesSpot =
     orderType === 'limit' &&
@@ -611,8 +628,8 @@ export function SpotTradePage() {
       setQuantity(qtyStr);
       syncTotalFromAmountAndPrice(qtyStr, parsedPrice);
     } else {
-      if (heldShares <= 0) return;
-      const scaled = new Decimal(heldShares).mul(fraction);
+      if (maxSellableShares <= 0) return;
+      const scaled = new Decimal(maxSellableShares).mul(fraction);
       const nextQty = scaled.gte(1)
         ? scaled.floor().toNumber()
         : scaled.toDecimalPlaces(8, Decimal.ROUND_DOWN).toNumber();
@@ -959,8 +976,14 @@ export function SpotTradePage() {
                     <div className="text-center">
                       <div className="text-[11px] text-slate-500">{company.symbol} Held</div>
                       <div className="text-slate-100 font-semibold truncate">
-                        {formatPrecisionQty(userHolding?.quantity ?? 0, pricePrecision, assetMaxPrecision)}
+                        {formatPrecisionQty(heldShares, pricePrecision, assetMaxPrecision)}
                       </div>
+                      {lockInfo.lockedCreatorShares > 0 && (
+                        <div className="text-[10px] text-amber-400 flex items-center justify-center gap-0.5 truncate mt-0.5">
+                          <Lock className="w-2.5 h-2.5 shrink-0" />
+                          <span>{formatPrecisionQty(lockInfo.lockedCreatorShares, pricePrecision, assetMaxPrecision)} locked</span>
+                        </div>
+                      )}
                     </div>
                     <div className="text-right">
                       <div className="text-[11px] text-slate-500">Total Equity</div>
@@ -969,6 +992,24 @@ export function SpotTradePage() {
                       </div>
                     </div>
                   </div>
+
+                  {lockInfo.lockedCreatorShares > 0 && side === 'sell' && (
+                    <div className="flex items-start gap-2 px-2.5 py-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 font-sans">
+                      <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div>
+                          Max sellable:{' '}
+                          <span className="font-mono font-semibold text-emerald-300">
+                            {formatPrecisionQty(maxSellableShares, pricePrecision, assetMaxPrecision)} {company.symbol}
+                          </span>{' '}
+                          (market-purchased only).
+                        </div>
+                        <div className="text-amber-300/80">
+                          {formatPrecisionQty(lockInfo.lockedCreatorShares, pricePrecision, assetMaxPrecision)} locked creator shares can only be used to add liquidity.
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Selected Order Book Tier Banner */}
                   {selectedBookTier && (
@@ -1067,10 +1108,9 @@ export function SpotTradePage() {
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs text-slate-400">Total Value (KSH)</label>
                       <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                        Avail:{' '}
                         {side === 'buy'
-                          ? formatPrecisionKsh(account.kshBalance, pricePrecision, referencePrices, assetMaxPrecision)
-                          : `${formatPrecisionQty(heldShares, pricePrecision, assetMaxPrecision)} ${company.symbol}`}
+                          ? `Avail: ${formatPrecisionKsh(account.kshBalance, pricePrecision, referencePrices, assetMaxPrecision)}`
+                          : `Sellable: ${formatPrecisionQty(maxSellableShares, pricePrecision, assetMaxPrecision)} ${company.symbol}`}
                       </span>
                     </div>
                     <input
@@ -1127,12 +1167,14 @@ export function SpotTradePage() {
                       </span>
                     </div>
                     {exceedsBalance && (
-                      <div className="flex items-center gap-1.5 text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1.5 font-sans mt-1">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <div className="flex items-start gap-1.5 text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1.5 font-sans mt-1">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                         <span>
                           {side === 'buy'
                             ? `Order exceeds available balance (${formatPrecisionKsh(account.kshBalance, pricePrecision, referencePrices, assetMaxPrecision)}).`
-                            : `Order exceeds held shares (${formatPrecisionQty(heldShares, pricePrecision, assetMaxPrecision)} ${company.symbol}).`}
+                            : attemptsLockedSell
+                              ? CREATOR_LOCK_REJECTION_MESSAGE
+                              : `Order exceeds sellable shares (${formatPrecisionQty(maxSellableShares, pricePrecision, assetMaxPrecision)} ${company.symbol}).`}
                         </span>
                       </div>
                     )}
@@ -1166,7 +1208,9 @@ export function SpotTradePage() {
                       : exceedsBalance
                         ? side === 'buy'
                           ? 'Insufficient KSH Balance'
-                          : `Insufficient ${company.symbol} Shares`
+                          : attemptsLockedSell
+                            ? 'Locked Creator Shares (Not Sellable)'
+                            : `Insufficient Sellable ${company.symbol}`
                         : `Confirm ${side === 'buy' ? 'Buy' : 'Sell'} ${orderType === 'market' ? 'Market' : 'Limit'} Order`}
                   </motion.button>
                 </motion.form>

@@ -224,7 +224,7 @@ export function CreateStockPage() {
         <div className="p-3.5 bg-[#11161F] border border-[#1E2633] rounded-lg flex items-start gap-3 text-xs text-slate-300">
           <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div>
-            New shares enter <span className="text-amber-400 font-semibold">Pending Approval</span> with your initial AMM liquidity locked. Once verified by an administrator, the <span className="text-emerald-400 font-semibold">Initial Supply</span> activates on the AMM pool at your starting price and remains under <span className="font-mono">X·Y=K</span> pricing, while your remaining reserve stays in your wallet.
+            New shares enter <span className="text-amber-400 font-semibold">Pending Approval</span> with your initial AMM liquidity locked. Once verified by an administrator, the <span className="text-emerald-400 font-semibold">Initial Supply</span> activates on the AMM pool at your starting price under <span className="font-mono">X·Y=K</span> pricing. All remaining creator reserve shares are <span className="text-amber-300 font-semibold">permanently locked (not sellable)</span> and may only be used to add liquidity to this stock.
           </div>
         </div>
       )}
@@ -461,7 +461,8 @@ export function CreateStockPage() {
                 AMM Pool (Circulating): <span className="text-emerald-400">{economics.ammSharePct.toFixed(1)}%</span>
               </span>
               <span>
-                Creator Wallet Reserve: <span className="text-amber-300">{economics.reserveSharePct.toFixed(1)}%</span>
+                Creator Locked Reserve (Liquidity Only, Not Sellable):{' '}
+                <span className="text-amber-300">{economics.reserveSharePct.toFixed(1)}%</span>
               </span>
             </div>
           </div>

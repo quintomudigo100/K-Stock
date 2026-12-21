@@ -449,6 +449,10 @@ export function subscribeExchangeFirestore(
             symbol: d.symbol,
             ownerUid: d.ownerUid,
             quantity: Number(d.quantity ?? 0),
+            lockedCreatorShares:
+              typeof d.lockedCreatorShares === 'number' ? Number(d.lockedCreatorShares) : undefined,
+            sellableShares:
+              typeof d.sellableShares === 'number' ? Number(d.sellableShares) : undefined,
             avgCostKsh: Number(d.avgCostKsh ?? 0),
             unclaimedDividendsKsh: Number(d.unclaimedDividendsKsh ?? 0),
             lastDividendClaimAt: tsToIso(d.lastDividendClaimAt),
@@ -879,21 +883,48 @@ export function subscribeExchangeFirestore(
                 const hd = holdSnap.data();
                 const prevQty = Number(hd.quantity ?? 0);
                 const prevAvg = Number(hd.avgCostKsh ?? execPrice);
-                const nextQty = Number((prevQty + creditShares).toFixed(6));
+                let prevLocked = 0;
+                if (typeof hd.lockedCreatorShares === 'number') {
+                  prevLocked = Math.max(0, Math.min(prevQty, Number(hd.lockedCreatorShares)));
+                } else {
+                  const compSnap = await getDoc(doc(db, 'companies', symbol));
+                  if (compSnap.exists() && compSnap.data().creatorUid === uid) {
+                    prevLocked = Math.max(
+                      0,
+                      Math.min(prevQty, Number(compSnap.data().creatorReservedSupply ?? 0)),
+                    );
+                  }
+                }
+                const prevSellable =
+                  typeof hd.sellableShares === 'number'
+                    ? Math.max(0, Math.min(prevQty - prevLocked, Number(hd.sellableShares)))
+                    : Math.max(0, prevQty - prevLocked);
+                const nextQty = new Decimal(prevQty).plus(creditShares).toDecimalPlaces(8).toNumber();
+                const nextSellable = new Decimal(prevSellable).plus(creditShares).toDecimalPlaces(8).toNumber();
                 const nextAvg =
                   nextQty > 0
-                    ? Number(((prevQty * prevAvg + creditShares * execPrice) / nextQty).toFixed(4))
+                    ? new Decimal(prevQty)
+                        .mul(prevAvg)
+                        .plus(new Decimal(creditShares).mul(execPrice))
+                        .div(nextQty)
+                        .toDecimalPlaces(12)
+                        .toNumber()
                     : execPrice;
                 batch.update(holdRef, {
                   quantity: nextQty,
+                  lockedCreatorShares: prevLocked,
+                  sellableShares: nextSellable,
                   avgCostKsh: nextAvg,
                   updatedAt: serverTimestamp(),
                 });
               } else {
+                const cleanCredit = new Decimal(creditShares).toDecimalPlaces(8).toNumber();
                 batch.set(holdRef, {
                   symbol,
                   ownerUid: uid,
-                  quantity: creditShares,
+                  quantity: cleanCredit,
+                  lockedCreatorShares: 0,
+                  sellableShares: cleanCredit,
                   avgCostKsh: execPrice,
                   unclaimedDividendsKsh: 0,
                   lastDividendClaimAt: Timestamp.now(),
