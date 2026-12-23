@@ -192,6 +192,7 @@ export interface PoolReserveMutation {
   kshReserve: number;
   kInvariant: number;
   feesEarnedTreasuryKsh: number;
+  feesEarnedShareholdersKsh: number;
   swapCount: number;
   spotPriceAfter: number;
 }
@@ -382,6 +383,8 @@ export function matchClobOrder(params: {
     remainingQty = new Decimal(0);
 
     // Update DEX liquidity pool reserves if pool exists and has adequate depth
+    const treasurySpreadPart = spreadRevenue.mul(BLUEPRINT_CONSTRAINTS.SWAP_TREASURY_SHARE).toDecimalPlaces(8);
+    const shareholderSpreadPart = spreadRevenue.minus(treasurySpreadPart).toDecimalPlaces(8);
     let marketPriceAfter = spot.dexReferencePrice;
     if (params.pool && params.pool.shareReserve > 0 && params.pool.kshReserve > 0) {
       if (params.side === 'buy' && params.pool.shareReserve > qtyNum * 1.02) {
@@ -393,7 +396,8 @@ export function matchClobOrder(params: {
           shareReserve: nextShares,
           kshReserve: nextKsh,
           kInvariant: nextK,
-          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toDecimalPlaces(8).toNumber(),
+          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(treasurySpreadPart).toDecimalPlaces(8).toNumber(),
+          feesEarnedShareholdersKsh: new Decimal(params.pool.feesEarnedShareholdersKsh).plus(shareholderSpreadPart).toDecimalPlaces(8).toNumber(),
           swapCount: params.pool.swapCount + 1,
           spotPriceAfter: marketPriceAfter,
         };
@@ -409,7 +413,8 @@ export function matchClobOrder(params: {
           shareReserve: nextShares,
           kshReserve: nextKsh,
           kInvariant: nextK,
-          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(spreadRevenue).toDecimalPlaces(8).toNumber(),
+          feesEarnedTreasuryKsh: new Decimal(params.pool.feesEarnedTreasuryKsh).plus(treasurySpreadPart).toDecimalPlaces(8).toNumber(),
+          feesEarnedShareholdersKsh: new Decimal(params.pool.feesEarnedShareholdersKsh).plus(shareholderSpreadPart).toDecimalPlaces(8).toNumber(),
           swapCount: params.pool.swapCount + 1,
           spotPriceAfter: marketPriceAfter,
         };

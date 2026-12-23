@@ -460,6 +460,98 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSharePosition(data, posId) {
+      return data.keys().hasAll(['id', 'symbol', 'ownerUid', 'quantity', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'symbol', 'ownerUid', 'quantity', 'updatedAt']) &&
+        isValidId(data.id) && data.id == posId &&
+        isValidSymbol(data.symbol) &&
+        isValidId(data.ownerUid) &&
+        data.id == data.symbol + '_' + data.ownerUid &&
+        data.quantity is number && data.quantity >= 0 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDividendPool(data, poolId) {
+      return data.keys().hasAll([
+          'id', 'sourceTradeId', 'symbol', 'revenueSource', 'totalRevenueKsh',
+          'platformAllocationKsh', 'shareholderPoolKsh', 'issuedSharesSnapshot',
+          'remainingPoolKsh', 'claimedPoolKsh', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sourceTradeId', 'symbol', 'revenueSource', 'totalRevenueKsh',
+          'platformAllocationKsh', 'shareholderPoolKsh', 'issuedSharesSnapshot',
+          'remainingPoolKsh', 'claimedPoolKsh', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == poolId &&
+        isValidId(data.sourceTradeId) &&
+        isValidSymbol(data.symbol) &&
+        data.revenueSource is string && data.revenueSource.size() >= 2 && data.revenueSource.size() <= 60 &&
+        data.totalRevenueKsh is number && data.totalRevenueKsh > 0 &&
+        data.platformAllocationKsh is number && data.platformAllocationKsh >= 0 &&
+        data.shareholderPoolKsh is number && data.shareholderPoolKsh > 0 &&
+        data.issuedSharesSnapshot is number && data.issuedSharesSnapshot > 0 &&
+        data.remainingPoolKsh is number && data.remainingPoolKsh >= 0 && data.remainingPoolKsh <= data.shareholderPoolKsh + 0.001 &&
+        data.claimedPoolKsh is number && data.claimedPoolKsh >= 0 && data.claimedPoolKsh <= data.shareholderPoolKsh + 0.001 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDividendEntitlement(data, entId) {
+      return data.keys().hasAll([
+          'id', 'poolId', 'sourceTradeId', 'symbol', 'userUid', 'revenueSource',
+          'sharesOwnedAtPool', 'issuedSharesSnapshot', 'ownershipPct',
+          'entitledAmountKsh', 'claimed', 'poolGeneratedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'poolId', 'sourceTradeId', 'symbol', 'userUid', 'revenueSource',
+          'sharesOwnedAtPool', 'issuedSharesSnapshot', 'ownershipPct',
+          'entitledAmountKsh', 'claimed', 'poolGeneratedAt', 'claimedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == entId &&
+        isValidId(data.poolId) &&
+        isValidId(data.sourceTradeId) &&
+        isValidSymbol(data.symbol) &&
+        isValidId(data.userUid) &&
+        data.id == data.poolId + '_' + data.userUid &&
+        data.revenueSource is string && data.revenueSource.size() >= 2 && data.revenueSource.size() <= 60 &&
+        data.sharesOwnedAtPool is number && data.sharesOwnedAtPool > 0 &&
+        data.issuedSharesSnapshot is number && data.issuedSharesSnapshot > 0 &&
+        data.ownershipPct is number && data.ownershipPct > 0 && data.ownershipPct <= 100.0001 &&
+        data.entitledAmountKsh is number && data.entitledAmountKsh >= 0 &&
+        data.claimed is bool &&
+        data.poolGeneratedAt is string && data.poolGeneratedAt.size() >= 8 && data.poolGeneratedAt.size() <= 64 &&
+        (!('claimedAt' in data) || data.claimedAt == null || data.claimedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDividendClaim(data, claimId) {
+      return data.keys().hasAll([
+          'id', 'poolId', 'sourceTradeId', 'symbol', 'userUid', 'revenueSource',
+          'poolGeneratedAt', 'sharesOwnedAtPool', 'issuedSharesSnapshot',
+          'ownershipPct', 'claimedAmountKsh', 'remainingUnclaimedAfterKsh', 'claimedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'poolId', 'sourceTradeId', 'symbol', 'userUid', 'revenueSource',
+          'poolGeneratedAt', 'sharesOwnedAtPool', 'issuedSharesSnapshot',
+          'ownershipPct', 'claimedAmountKsh', 'remainingUnclaimedAfterKsh', 'claimedAt'
+        ]) &&
+        isValidId(data.id) && data.id == claimId &&
+        isValidId(data.poolId) &&
+        isValidId(data.sourceTradeId) &&
+        isValidSymbol(data.symbol) &&
+        isValidId(data.userUid) &&
+        data.id == 'divclaim-' + data.poolId + '-' + data.userUid &&
+        data.revenueSource is string && data.revenueSource.size() >= 2 && data.revenueSource.size() <= 60 &&
+        data.poolGeneratedAt is string && data.poolGeneratedAt.size() >= 8 && data.poolGeneratedAt.size() <= 64 &&
+        data.sharesOwnedAtPool is number && data.sharesOwnedAtPool >= 0 &&
+        data.issuedSharesSnapshot is number && data.issuedSharesSnapshot > 0 &&
+        data.ownershipPct is number && data.ownershipPct >= 0 && data.ownershipPct <= 100.0001 &&
+        data.claimedAmountKsh is number && data.claimedAmountKsh > 0 &&
+        data.remainingUnclaimedAfterKsh is number && data.remainingUnclaimedAfterKsh >= 0 &&
+        data.claimedAt is timestamp;
+    }
+
     // Admins registry (Only Super Admin mudigoomondi@gmail.com can grant/revoke admins)
     match /admins/{adminUid} {
       allow get: if isSignedIn() && (request.auth.uid == adminUid || isAdmin());
@@ -916,6 +1008,119 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidSymbol(symbol);
+    }
+
+    // Non-PII Share Position Snapshots (for verified proportional dividend entitlement calculations)
+    match /sharePositions/{posId} {
+      allow get: if isSignedIn() && isValidId(posId);
+      allow list: if isSignedIn() && resource.data.quantity >= 0;
+      allow create, update: if isVerified() && isValidId(posId) &&
+        isValidSharePosition(incoming(), posId) &&
+        (isOwner(incoming().ownerUid) || isAdmin()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(posId);
+    }
+
+    // Per-Trade 30% Shareholder Dividend Pools (1-to-1 deterministic tie to executed trade; no duplicate revenue distributions)
+    match /dividendPools/{poolId} {
+      allow get: if isSignedIn() && isValidId(poolId);
+      allow list: if isSignedIn() && resource.data.shareholderPoolKsh > 0;
+      allow create: if isVerified() && isValidId(poolId) &&
+        isValidDividendPool(incoming(), poolId) &&
+        poolId == 'divpool-' + incoming().sourceTradeId &&
+        existsAfter(/databases/$(database)/documents/trades/$(incoming().sourceTradeId)) &&
+        getAfter(/databases/$(database)/documents/trades/$(incoming().sourceTradeId)).data.symbol == incoming().symbol &&
+        getAfter(/databases/$(database)/documents/trades/$(incoming().sourceTradeId)).data.feeKsh >= incoming().totalRevenueKsh - 0.0001 &&
+        incoming().platformAllocationKsh >= incoming().totalRevenueKsh * 0.7 - 0.001 &&
+        incoming().platformAllocationKsh <= incoming().totalRevenueKsh * 0.7 + 0.001 &&
+        incoming().shareholderPoolKsh >= incoming().totalRevenueKsh * 0.3 - 0.001 &&
+        incoming().shareholderPoolKsh <= incoming().totalRevenueKsh * 0.3 + 0.001 &&
+        incoming().remainingPoolKsh == incoming().shareholderPoolKsh &&
+        incoming().claimedPoolKsh == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(poolId) &&
+        isValidDividendPool(incoming(), poolId) &&
+        incoming().id == existing().id &&
+        incoming().sourceTradeId == existing().sourceTradeId &&
+        incoming().symbol == existing().symbol &&
+        incoming().revenueSource == existing().revenueSource &&
+        incoming().totalRevenueKsh == existing().totalRevenueKsh &&
+        incoming().platformAllocationKsh == existing().platformAllocationKsh &&
+        incoming().shareholderPoolKsh == existing().shareholderPoolKsh &&
+        incoming().issuedSharesSnapshot == existing().issuedSharesSnapshot &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['remainingPoolKsh', 'claimedPoolKsh', 'updatedAt']) &&
+        incoming().remainingPoolKsh < existing().remainingPoolKsh &&
+        incoming().claimedPoolKsh > existing().claimedPoolKsh &&
+        existsAfter(/databases/$(database)/documents/dividendClaims/$('divclaim-' + poolId + '-' + request.auth.uid)) &&
+        getAfter(/databases/$(database)/documents/dividendClaims/$('divclaim-' + poolId + '-' + request.auth.uid)).data.claimedAmountKsh <= existing().remainingPoolKsh + 0.0001 &&
+        incoming().remainingPoolKsh >= existing().remainingPoolKsh - getAfter(/databases/$(database)/documents/dividendClaims/$('divclaim-' + poolId + '-' + request.auth.uid)).data.claimedAmountKsh - 0.001 &&
+        incoming().claimedPoolKsh <= existing().claimedPoolKsh + getAfter(/databases/$(database)/documents/dividendClaims/$('divclaim-' + poolId + '-' + request.auth.uid)).data.claimedAmountKsh + 0.001;
+      allow delete: if false;
+    }
+
+    // Stored Per-Shareholder Dividend Entitlements (computed from ownership snapshot at pool creation)
+    match /dividendEntitlements/{entId} {
+      allow get: if isSignedIn() && isValidId(entId) && (
+        isOwner(existing().userUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerified() && isValidId(entId) &&
+        isValidDividendEntitlement(incoming(), entId) &&
+        existsAfter(/databases/$(database)/documents/dividendPools/$(incoming().poolId)) &&
+        getAfter(/databases/$(database)/documents/dividendPools/$(incoming().poolId)).data.symbol == incoming().symbol &&
+        exists(/databases/$(database)/documents/sharePositions/$(incoming().symbol + '_' + incoming().userUid)) &&
+        incoming().sharesOwnedAtPool == get(/databases/$(database)/documents/sharePositions/$(incoming().symbol + '_' + incoming().userUid)).data.quantity &&
+        incoming().issuedSharesSnapshot == getAfter(/databases/$(database)/documents/dividendPools/$(incoming().poolId)).data.issuedSharesSnapshot &&
+        incoming().entitledAmountKsh <= (getAfter(/databases/$(database)/documents/dividendPools/$(incoming().poolId)).data.shareholderPoolKsh * (incoming().sharesOwnedAtPool / incoming().issuedSharesSnapshot)) + 0.001 &&
+        incoming().claimed == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(entId) &&
+        isValidDividendEntitlement(incoming(), entId) &&
+        isOwner(existing().userUid) &&
+        existing().claimed == false &&
+        incoming().claimed == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedAt', 'updatedAt']) &&
+        incoming().claimedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/dividendClaims/$('divclaim-' + existing().poolId + '-' + request.auth.uid));
+      allow delete: if false;
+    }
+
+    // Immutable Dividend Claim Receipts (strictly prevents duplicate claims)
+    match /dividendClaims/{claimId} {
+      allow get: if isSignedIn() && isValidId(claimId) && (
+        isOwner(existing().userUid) || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerified() && isValidId(claimId) &&
+        isValidDividendClaim(incoming(), claimId) &&
+        incoming().userUid == request.auth.uid &&
+        incoming().claimedAt == request.time && (
+          (
+            incoming().poolId != 'legacy-' + incoming().symbol &&
+            exists(/databases/$(database)/documents/dividendPools/$(incoming().poolId)) &&
+            exists(/databases/$(database)/documents/dividendEntitlements/$(incoming().poolId + '_' + request.auth.uid)) &&
+            get(/databases/$(database)/documents/dividendEntitlements/$(incoming().poolId + '_' + request.auth.uid)).data.claimed == false &&
+            getAfter(/databases/$(database)/documents/dividendEntitlements/$(incoming().poolId + '_' + request.auth.uid)).data.claimed == true &&
+            incoming().claimedAmountKsh <= get(/databases/$(database)/documents/dividendEntitlements/$(incoming().poolId + '_' + request.auth.uid)).data.entitledAmountKsh + 0.0001 &&
+            incoming().claimedAmountKsh <= get(/databases/$(database)/documents/dividendPools/$(incoming().poolId)).data.remainingPoolKsh + 0.0001
+          ) || (
+            incoming().poolId == 'legacy-' + incoming().symbol &&
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)/holdings/$(incoming().symbol)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)/holdings/$(incoming().symbol)).data.unclaimedDividendsKsh > 0 &&
+            incoming().claimedAmountKsh <= get(/databases/$(database)/documents/users/$(request.auth.uid)/holdings/$(incoming().symbol)).data.unclaimedDividendsKsh + 0.0001 &&
+            getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/holdings/$(incoming().symbol)).data.unclaimedDividendsKsh == 0
+          )
+        );
+      allow update, delete: if false;
     }
   }
 }

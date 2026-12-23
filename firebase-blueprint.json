@@ -336,6 +336,95 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["stockId", "ammPrice", "spreadStepPct", "bidLevels", "askLevels", "updatedAt"]
+    },
+    "SharePosition": {
+      "title": "SharePosition",
+      "description": "Non-PII shareholder position snapshot used to verify proportional ownership for dividend pool allocations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quantity": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "symbol", "ownerUid", "quantity", "updatedAt"]
+    },
+    "DividendPoolEvent": {
+      "title": "DividendPoolEvent",
+      "description": "Per-trade 30% shareholder dividend pool generated strictly from executed share trading revenue.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceTradeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "revenueSource": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "totalRevenueKsh": { "type": "number" },
+        "platformAllocationKsh": { "type": "number" },
+        "shareholderPoolKsh": { "type": "number" },
+        "issuedSharesSnapshot": { "type": "number" },
+        "remainingPoolKsh": { "type": "number" },
+        "claimedPoolKsh": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "sourceTradeId", "symbol", "revenueSource", "totalRevenueKsh",
+        "platformAllocationKsh", "shareholderPoolKsh", "issuedSharesSnapshot",
+        "remainingPoolKsh", "claimedPoolKsh", "createdAt", "updatedAt"
+      ]
+    },
+    "DividendEntitlement": {
+      "title": "DividendEntitlement",
+      "description": "Persisted per-shareholder dividend allocation calculated from ownership percentage at pool creation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "poolId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceTradeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "revenueSource": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "sharesOwnedAtPool": { "type": "number" },
+        "issuedSharesSnapshot": { "type": "number" },
+        "ownershipPct": { "type": "number" },
+        "entitledAmountKsh": { "type": "number" },
+        "claimed": { "type": "boolean" },
+        "poolGeneratedAt": { "type": "string", "format": "date-time" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "poolId", "sourceTradeId", "symbol", "userUid", "revenueSource",
+        "sharesOwnedAtPool", "issuedSharesSnapshot", "ownershipPct",
+        "entitledAmountKsh", "claimed", "poolGeneratedAt", "createdAt", "updatedAt"
+      ]
+    },
+    "DividendClaimRecord": {
+      "title": "DividendClaimRecord",
+      "description": "Immutable dividend claim receipt preventing duplicate claims and tracking dividend payout history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "poolId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceTradeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[A-Z0-9]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "revenueSource": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "poolGeneratedAt": { "type": "string", "format": "date-time" },
+        "sharesOwnedAtPool": { "type": "number" },
+        "issuedSharesSnapshot": { "type": "number" },
+        "ownershipPct": { "type": "number" },
+        "claimedAmountKsh": { "type": "number" },
+        "remainingUnclaimedAfterKsh": { "type": "number" },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "poolId", "sourceTradeId", "symbol", "userUid", "revenueSource",
+        "poolGeneratedAt", "sharesOwnedAtPool", "issuedSharesSnapshot",
+        "ownershipPct", "claimedAmountKsh", "remainingUnclaimedAfterKsh", "claimedAt"
+      ]
     }
   },
   "firestore": {
@@ -410,6 +499,22 @@
     "/orderBooks/{symbol}": {
       "schema": { "$ref": "#/entities/OrderBook" },
       "description": "Live hybrid AMM + CLOB order book snapshots indexed by approved stock symbol."
+    },
+    "/sharePositions/{posId}": {
+      "schema": { "$ref": "#/entities/SharePosition" },
+      "description": "Non-PII shareholder balance snapshots keyed by {symbol}_{ownerUid}."
+    },
+    "/dividendPools/{poolId}": {
+      "schema": { "$ref": "#/entities/DividendPoolEvent" },
+      "description": "Per-trade 30% shareholder dividend pools tied 1-to-1 to executed trades."
+    },
+    "/dividendEntitlements/{entId}": {
+      "schema": { "$ref": "#/entities/DividendEntitlement" },
+      "description": "Stored proportional dividend entitlements per pool and shareholder."
+    },
+    "/dividendClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/DividendClaimRecord" },
+      "description": "Immutable dividend claim history keyed deterministically by divclaim-{poolId}-{userUid}."
     }
   }
 }

@@ -33,6 +33,9 @@ import {
   type ClobOrder,
   type CompanyStock,
   type DisputeTicket,
+  type DividendClaimRecord,
+  type DividendEntitlement,
+  type DividendPoolEvent,
   type EscrowProvider,
   type EscrowTransaction,
   type LiquidityPool,
@@ -40,6 +43,7 @@ import {
   type PlatformFeeConfig,
   type PlatformTreasury,
   type ShareHolding,
+  type SharePosition,
   type TradeExecution,
   type UserAccount,
   type UserNotification,
@@ -362,6 +366,10 @@ export interface SyncCallbacks {
   onFeeConfig: (feeConfig: PlatformFeeConfig) => void;
   onWalletTransfers: (transfers: WalletTransfer[]) => void;
   onOrderBooks: (books: OrderBookRecord[]) => void;
+  onSharePositions: (positions: SharePosition[]) => void;
+  onDividendPools: (pools: DividendPoolEvent[]) => void;
+  onDividendEntitlements: (entitlements: DividendEntitlement[]) => void;
+  onDividendClaims: (claims: DividendClaimRecord[]) => void;
 }
 
 function mapWalletTransferDoc(d: Record<string, unknown>): WalletTransfer {
@@ -466,7 +474,8 @@ export function subscribeExchangeFirestore(
     ),
   );
 
-  // 2. Private shareholding wallet
+  // 2. Private shareholding wallet (+ lazy sync of non-PII sharePositions for proportional dividends)
+  const syncedPosQty = new Map<string, number>();
   unsubs.push(
     onSnapshot(
       query(collection(db, 'users', uid, 'holdings'), where('ownerUid', '==', uid), limit(50)),
@@ -488,6 +497,28 @@ export function subscribeExchangeFirestore(
           };
         });
         cb.onHoldings(list);
+
+        // Keep public non-PII sharePositions synced so every existing shareholder is eligible for new trade dividends
+        list.forEach((h) => {
+          const posId = `${h.symbol}_${uid}`;
+          if (syncedPosQty.get(posId) === h.quantity) return;
+          syncedPosQty.set(posId, h.quantity);
+          void getDoc(doc(db, 'sharePositions', posId))
+            .then((posSnap) => {
+              const existingQty = posSnap.exists() ? Number(posSnap.data().quantity ?? -1) : -1;
+              if (existingQty !== h.quantity && (h.quantity > 0 || posSnap.exists())) {
+                return setDoc(doc(db, 'sharePositions', posId), {
+                  id: posId,
+                  symbol: h.symbol,
+                  ownerUid: uid,
+                  quantity: h.quantity,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              return undefined;
+            })
+            .catch((err) => console.warn('Share position sync notice:', err));
+        });
       },
       (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/holdings`),
     ),
@@ -945,6 +976,14 @@ export function subscribeExchangeFirestore(
                   avgCostKsh: nextAvg,
                   updatedAt: serverTimestamp(),
                 });
+                const posId = `${symbol}_${uid}`;
+                batch.set(doc(db, 'sharePositions', posId), {
+                  id: posId,
+                  symbol,
+                  ownerUid: uid,
+                  quantity: nextQty,
+                  updatedAt: serverTimestamp(),
+                });
               } else {
                 const cleanCredit = new Decimal(creditShares).toDecimalPlaces(8).toNumber();
                 batch.set(holdRef, {
@@ -956,6 +995,14 @@ export function subscribeExchangeFirestore(
                   avgCostKsh: execPrice,
                   unclaimedDividendsKsh: 0,
                   lastDividendClaimAt: Timestamp.now(),
+                  updatedAt: serverTimestamp(),
+                });
+                const posId = `${symbol}_${uid}`;
+                batch.set(doc(db, 'sharePositions', posId), {
+                  id: posId,
+                  symbol,
+                  ownerUid: uid,
+                  quantity: cleanCredit,
                   updatedAt: serverTimestamp(),
                 });
               }
@@ -1062,6 +1109,121 @@ export function subscribeExchangeFirestore(
         cb.onOrderBooks(books);
       },
       (err) => console.warn('OrderBooks listener notice:', err),
+    ),
+  );
+
+  // 17. Real-time Non-PII Share Positions (for proportional dividend distribution)
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'sharePositions'), where('quantity', '>=', 0), limit(300)),
+      (snap) => {
+        const positions: SharePosition[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id ?? docSnap.id),
+            symbol: String(d.symbol ?? ''),
+            ownerUid: String(d.ownerUid ?? ''),
+            quantity: Number(d.quantity ?? 0),
+            updatedAt: tsToIso(d.updatedAt),
+          };
+        });
+        cb.onSharePositions(positions);
+      },
+      (err) => console.warn('SharePositions listener notice:', err),
+    ),
+  );
+
+  // 18. Per-Trade 30% Shareholder Dividend Pools
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'dividendPools'), where('shareholderPoolKsh', '>', 0), limit(200)),
+      (snap) => {
+        const pools: DividendPoolEvent[] = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: String(d.id ?? docSnap.id),
+              sourceTradeId: String(d.sourceTradeId ?? ''),
+              symbol: String(d.symbol ?? ''),
+              revenueSource: String(d.revenueSource ?? 'Trading Revenue'),
+              totalRevenueKsh: Number(d.totalRevenueKsh ?? 0),
+              platformAllocationKsh: Number(d.platformAllocationKsh ?? 0),
+              shareholderPoolKsh: Number(d.shareholderPoolKsh ?? 0),
+              issuedSharesSnapshot: Number(d.issuedSharesSnapshot ?? 0),
+              remainingPoolKsh: Number(d.remainingPoolKsh ?? 0),
+              claimedPoolKsh: Number(d.claimedPoolKsh ?? 0),
+              createdAt: tsToIso(d.createdAt),
+              updatedAt: tsToIso(d.updatedAt),
+            };
+          })
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        cb.onDividendPools(pools);
+      },
+      (err) => console.warn('DividendPools listener notice:', err),
+    ),
+  );
+
+  // 19. User's Stored Dividend Entitlements
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'dividendEntitlements'), where('userUid', '==', uid), limit(200)),
+      (snap) => {
+        const entitlements: DividendEntitlement[] = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: String(d.id ?? docSnap.id),
+              poolId: String(d.poolId ?? ''),
+              sourceTradeId: String(d.sourceTradeId ?? ''),
+              symbol: String(d.symbol ?? ''),
+              userUid: String(d.userUid ?? ''),
+              revenueSource: String(d.revenueSource ?? 'Trading Revenue'),
+              sharesOwnedAtPool: Number(d.sharesOwnedAtPool ?? 0),
+              issuedSharesSnapshot: Number(d.issuedSharesSnapshot ?? 0),
+              ownershipPct: Number(d.ownershipPct ?? 0),
+              entitledAmountKsh: Number(d.entitledAmountKsh ?? 0),
+              claimed: Boolean(d.claimed),
+              poolGeneratedAt: String(d.poolGeneratedAt ?? tsToIso(d.createdAt)),
+              claimedAt: d.claimedAt ? tsToIso(d.claimedAt) : null,
+              createdAt: tsToIso(d.createdAt),
+              updatedAt: tsToIso(d.updatedAt),
+            };
+          })
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        cb.onDividendEntitlements(entitlements);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'dividendEntitlements'),
+    ),
+  );
+
+  // 20. User's Immutable Dividend Claim History
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'dividendClaims'), where('userUid', '==', uid), limit(200)),
+      (snap) => {
+        const claims: DividendClaimRecord[] = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: String(d.id ?? docSnap.id),
+              poolId: String(d.poolId ?? ''),
+              sourceTradeId: String(d.sourceTradeId ?? ''),
+              symbol: String(d.symbol ?? ''),
+              userUid: String(d.userUid ?? ''),
+              revenueSource: String(d.revenueSource ?? 'Trading Revenue'),
+              poolGeneratedAt: String(d.poolGeneratedAt ?? ''),
+              sharesOwnedAtPool: Number(d.sharesOwnedAtPool ?? 0),
+              issuedSharesSnapshot: Number(d.issuedSharesSnapshot ?? 0),
+              ownershipPct: Number(d.ownershipPct ?? 0),
+              claimedAmountKsh: Number(d.claimedAmountKsh ?? 0),
+              remainingUnclaimedAfterKsh: Number(d.remainingUnclaimedAfterKsh ?? 0),
+              claimedAt: tsToIso(d.claimedAt),
+            };
+          })
+          .sort((a, b) => new Date(b.claimedAt).getTime() - new Date(a.claimedAt).getTime());
+        cb.onDividendClaims(claims);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'dividendClaims'),
     ),
   );
 

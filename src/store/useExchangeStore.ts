@@ -1,13 +1,18 @@
 import Decimal from 'decimal.js';
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
   increment,
+  limit,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   writeBatch,
   type WriteBatch,
 } from 'firebase/firestore';
@@ -16,6 +21,11 @@ import { create } from 'zustand';
 import { INITIAL_FEE_CONFIG, INITIAL_TREASURY } from '../data/seedMarket';
 import { computeAddLiquidity, quoteAmmSwap } from '../engines/ammEngine';
 import { getSpotPricingFromDex, matchClobOrder } from '../engines/clobEngine';
+import {
+  computeShareholderDividend,
+  splitTradingRevenue,
+  summarizeSymbolDividends,
+} from '../engines/dividendEngine';
 import { buildHybridOrderBook, computeSyncedAmmPrice } from '../engines/hybridOrderbookEngine';
 import { startTradeLifecycleActor } from '../engines/tradeLifecycleMachine';
 import { tradingEventBus } from '../engines/tradingEventBus';
@@ -34,6 +44,9 @@ import {
   type CompanyStock,
   type DisputeStatus,
   type DisputeTicket,
+  type DividendClaimRecord,
+  type DividendEntitlement,
+  type DividendPoolEvent,
   type EscrowProvider,
   type EscrowTransaction,
   type LiquidityPool,
@@ -47,6 +60,7 @@ import {
   type PlatformTreasury,
   type PrecisionMode,
   type ShareHolding,
+  type SharePosition,
   type SpreadConfigMode,
   type Timeframe,
   type TradeExecution,
@@ -90,6 +104,10 @@ interface ExchangeState {
   notifications: UserNotification[];
   auditLogs: AdminAuditLog[];
   walletTransfers: WalletTransfer[];
+  sharePositions: SharePosition[];
+  dividendPools: DividendPoolEvent[];
+  dividendEntitlements: DividendEntitlement[];
+  dividendClaims: DividendClaimRecord[];
   treasury: PlatformTreasury;
   feeConfig: PlatformFeeConfig;
   toasts: NotificationToast[];
@@ -133,6 +151,10 @@ interface ExchangeState {
   setNotifications: (notifications: UserNotification[]) => void;
   setAuditLogs: (logs: AdminAuditLog[]) => void;
   setWalletTransfers: (transfers: WalletTransfer[]) => void;
+  setSharePositions: (positions: SharePosition[]) => void;
+  setDividendPools: (pools: DividendPoolEvent[]) => void;
+  setDividendEntitlements: (entitlements: DividendEntitlement[]) => void;
+  setDividendClaims: (claims: DividendClaimRecord[]) => void;
   setTreasury: (treasury: PlatformTreasury) => void;
   setFeeConfig: (feeConfig: PlatformFeeConfig) => void;
   pushToast: (toast: Omit<NotificationToast, 'id'>) => void;
@@ -298,6 +320,10 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   notifications: [],
   auditLogs: [],
   walletTransfers: [],
+  sharePositions: [],
+  dividendPools: [],
+  dividendEntitlements: [],
+  dividendClaims: [],
   treasury: INITIAL_TREASURY,
   feeConfig: INITIAL_FEE_CONFIG,
   toasts: [],
@@ -339,6 +365,10 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             notifications: [],
             auditLogs: [],
             walletTransfers: [],
+            sharePositions: [],
+            dividendPools: [],
+            dividendEntitlements: [],
+            dividendClaims: [],
             allUsers: [],
             lastTransferLifecycle: null,
             pendingTransferCount: 0,
@@ -365,6 +395,10 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   setNotifications: (notifications) => set({ notifications }),
   setAuditLogs: (auditLogs) => set({ auditLogs }),
   setWalletTransfers: (walletTransfers) => set({ walletTransfers }),
+  setSharePositions: (sharePositions) => set({ sharePositions }),
+  setDividendPools: (dividendPools) => set({ dividendPools }),
+  setDividendEntitlements: (dividendEntitlements) => set({ dividendEntitlements }),
+  setDividendClaims: (dividendClaims) => set({ dividendClaims }),
   setTreasury: (treasury) => set({ treasury }),
   setFeeConfig: (feeConfig) => set({ feeConfig }),
 
@@ -973,6 +1007,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
+      const posId = `${symbol}_${uid}`;
+      batch.set(doc(db, 'sharePositions', posId), {
+        id: posId,
+        symbol,
+        ownerUid: uid,
+        quantity: creatorReservedSupply,
+        updatedAt: serverTimestamp(),
+      });
       batch.update(doc(db, 'platform', 'treasury'), {
         treasuryBalanceKsh: increment(fee),
         creationFeesKsh: increment(fee),
@@ -1088,6 +1130,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           updatedAt: serverTimestamp(),
         });
       }
+      const posId = `${symbol}_${uid}`;
+      batch.set(doc(db, 'sharePositions', posId), {
+        id: posId,
+        symbol,
+        ownerUid: uid,
+        quantity: creatorReservedSupply,
+        updatedAt: serverTimestamp(),
+      });
       await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `companies/${symbol}`);
@@ -1142,6 +1192,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         quantity: alloc.nextTotal,
         lockedCreatorShares: alloc.nextLocked,
         sellableShares: alloc.nextSellable,
+        updatedAt: serverTimestamp(),
+      });
+      const posId = `${symbol}_${uid}`;
+      batch.set(doc(db, 'sharePositions', posId), {
+        id: posId,
+        symbol,
+        ownerUid: uid,
+        quantity: alloc.nextTotal,
         updatedAt: serverTimestamp(),
       });
       if (existingPool) {
@@ -1271,7 +1329,9 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
 
     const tradeVolumeKsh = direction === 'ksh_to_shares' ? amountIn : quote.outputAmount;
     const tradeId = `trd-${uuidv4().slice(0, 12)}`;
-    const nextDividendShare = quote.shareholderFeeKsh;
+    const revenueSplit = splitTradingRevenue(quote.feeKsh);
+    const issuedSharesSnapshot = company.totalSupply > 0 ? company.totalSupply : company.circulatingSupply;
+    const liveHolders = await fetchLiveSymbolSharePositions(symbol, uid, get().sharePositions);
 
     try {
       const batch = writeBatch(db);
@@ -1282,7 +1342,6 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           quantity: nextShareQty,
           lockedCreatorShares: nextLockedShares,
           sellableShares: nextSellableShares,
-          unclaimedDividendsKsh: Number((holding.unclaimedDividendsKsh + nextDividendShare).toFixed(4)),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -1293,24 +1352,32 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           lockedCreatorShares: 0,
           sellableShares: nextSellableShares,
           avgCostKsh: quote.effectivePrice,
-          unclaimedDividendsKsh: nextDividendShare,
-          lastDividendClaimAt: Timestamp.fromMillis(Date.now() - BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS),
+          unclaimedDividendsKsh: 0,
+          lastDividendClaimAt: Timestamp.now(),
           updatedAt: serverTimestamp(),
         });
       }
+      const posId = `${symbol}_${uid}`;
+      batch.set(doc(db, 'sharePositions', posId), {
+        id: posId,
+        symbol,
+        ownerUid: uid,
+        quantity: nextShareQty,
+        updatedAt: serverTimestamp(),
+      });
       batch.update(doc(db, 'pools', symbol), {
         shareReserve: quote.newShareReserve,
         kshReserve: quote.newKshReserve,
         kInvariant: quote.kInvariant,
-        feesEarnedTreasuryKsh: Number((pool.feesEarnedTreasuryKsh + quote.treasuryFeeKsh).toFixed(4)),
-        feesEarnedShareholdersKsh: Number((pool.feesEarnedShareholdersKsh + quote.shareholderFeeKsh).toFixed(4)),
+        feesEarnedTreasuryKsh: Number((pool.feesEarnedTreasuryKsh + revenueSplit.platformAllocationKsh).toFixed(8)),
+        feesEarnedShareholdersKsh: Number((pool.feesEarnedShareholdersKsh + revenueSplit.shareholderPoolKsh).toFixed(8)),
         swapCount: pool.swapCount + 1,
         updatedAt: serverTimestamp(),
       });
       batch.update(doc(db, 'companies', symbol), {
         currentPrice: quote.spotPriceAfter,
         volume24h: Number((company.volume24h + tradeVolumeKsh).toFixed(2)),
-        dividendPoolKsh: Number((company.dividendPoolKsh + quote.shareholderFeeKsh).toFixed(4)),
+        dividendPoolKsh: Number((company.dividendPoolKsh + revenueSplit.shareholderPoolKsh).toFixed(8)),
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'trades', tradeId), {
@@ -1323,15 +1390,32 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         price: quote.spotPriceAfter,
         quantity: direction === 'ksh_to_shares' ? quote.outputAmount : amountIn,
         totalKsh: Number(tradeVolumeKsh.toFixed(2)),
-        feeKsh: quote.feeKsh,
+        feeKsh: revenueSplit.totalRevenueKsh,
         createdAt: serverTimestamp(),
       });
       batch.update(doc(db, 'platform', 'treasury'), {
-        treasuryBalanceKsh: increment(quote.treasuryFeeKsh),
-        swapFeesKsh: increment(quote.treasuryFeeKsh),
+        treasuryBalanceKsh: increment(revenueSplit.platformAllocationKsh),
+        swapFeesKsh: increment(revenueSplit.platformAllocationKsh),
         updatedAt: serverTimestamp(),
       });
+      const overflowEntitlements = stageTradeDividendDistributions({
+        mainBatch: batch,
+        tradeEvents: [
+          {
+            tradeId,
+            revenueSource: 'AMM Swap Fee',
+            feeKsh: revenueSplit.totalRevenueKsh,
+          },
+        ],
+        symbol,
+        issuedSharesSnapshot,
+        holders: liveHolders,
+        maxMainBatchEntitlements: 4,
+      });
       await batch.commit();
+      if (overflowEntitlements.length > 0) {
+        await commitOverflowDividendEntitlements(overflowEntitlements);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `pools/${symbol}`);
     }
@@ -1695,6 +1779,33 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             }
           : pool;
 
+      const liveHolders =
+        match.executedTrades.some((t) => t.feeKsh > 0)
+          ? await fetchLiveSymbolSharePositions(symbol, uid, get().sharePositions)
+          : [];
+      const issuedSharesSnapshot =
+        company.totalSupply > 0 ? company.totalSupply : company.circulatingSupply;
+
+      let clobPlatformTotal = new Decimal(0);
+      let clobShareholderTotal = new Decimal(0);
+      const clobRevenueEvents = match.executedTrades
+        .filter((trd) => trd.feeKsh > 0)
+        .map((trd) => {
+          const split = splitTradingRevenue(trd.feeKsh);
+          clobPlatformTotal = clobPlatformTotal.plus(split.platformAllocationKsh);
+          clobShareholderTotal = clobShareholderTotal.plus(split.shareholderPoolKsh);
+          const isDexCounterparty =
+            trd.buyerUid.startsWith('dex-') || trd.sellerUid.startsWith('dex-');
+          return {
+            tradeId: trd.id,
+            revenueSource: isDexCounterparty ? 'Spot DEX Spread Fee' : 'CLOB Match Fee',
+            feeKsh: split.totalRevenueKsh,
+          };
+        });
+
+      const clobPlatformAllocationKsh = clobPlatformTotal.toDecimalPlaces(8).toNumber();
+      const clobShareholderPoolKsh = clobShareholderTotal.toDecimalPlaces(8).toNumber();
+
       // 3. SETTLING (BalanceSettlementWorkflow -> atomic Firestore writeBatch)
       actor.send({ type: 'SETTLE' });
       syncLifecycle();
@@ -1724,7 +1835,18 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           sellableShares: safeNextSellableShares,
           avgCostKsh: nextAvgCost,
           unclaimedDividendsKsh: 0,
-          lastDividendClaimAt: Timestamp.fromMillis(Date.now() - BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS),
+          lastDividendClaimAt: Timestamp.now(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (existingHoldingSnap.exists() || safeNextShares > 0 || side === 'buy') {
+        const posId = `${symbol}_${uid}`;
+        batch.set(doc(db, 'sharePositions', posId), {
+          id: posId,
+          symbol,
+          ownerUid: uid,
+          quantity: safeNextShares,
           updatedAt: serverTimestamp(),
         });
       }
@@ -1776,6 +1898,7 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
           kshReserve: match.poolMutation.kshReserve,
           kInvariant: match.poolMutation.kInvariant,
           feesEarnedTreasuryKsh: match.poolMutation.feesEarnedTreasuryKsh,
+          feesEarnedShareholdersKsh: match.poolMutation.feesEarnedShareholdersKsh,
           swapCount: match.poolMutation.swapCount,
           updatedAt: serverTimestamp(),
         });
@@ -1791,16 +1914,31 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       batch.update(doc(db, 'companies', symbol), {
         currentPrice: nextMarketPrice,
         volume24h: Number(new Decimal(company.volume24h).plus(filledNotional).toFixed(8)),
+        dividendPoolKsh: Number(
+          new Decimal(company.dividendPoolKsh).plus(clobShareholderPoolKsh).toFixed(8),
+        ),
         updatedAt: serverTimestamp(),
       });
 
-      if (spreadFee > 0) {
+      if (clobPlatformAllocationKsh > 0) {
         batch.update(doc(db, 'platform', 'treasury'), {
-          treasuryBalanceKsh: increment(spreadFee),
-          tradingSpreadsKsh: increment(spreadFee),
+          treasuryBalanceKsh: increment(clobPlatformAllocationKsh),
+          tradingSpreadsKsh: increment(clobPlatformAllocationKsh),
           updatedAt: serverTimestamp(),
         });
       }
+
+      const overflowEntitlements =
+        clobRevenueEvents.length > 0
+          ? stageTradeDividendDistributions({
+              mainBatch: batch,
+              tradeEvents: clobRevenueEvents,
+              symbol,
+              issuedSharesSnapshot,
+              holders: liveHolders,
+              maxMainBatchEntitlements: 4,
+            })
+          : [];
 
       // Synchronize Order Book snapshot document atomically with trade
       const makerPreviewMap = new Map(match.updatedCounterOrders.map((m) => [m.id, m]));
@@ -1812,6 +1950,9 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
         ...company,
         currentPrice: nextMarketPrice,
         volume24h: Number(new Decimal(company.volume24h).plus(filledNotional).toFixed(8)),
+        dividendPoolKsh: Number(
+          new Decimal(company.dividendPoolKsh).plus(clobShareholderPoolKsh).toFixed(8),
+        ),
       };
       const bookSnapshot = buildHybridOrderBook({
         company: nextCompanyPreview,
@@ -1826,6 +1967,9 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
       });
 
       await batch.commit();
+      if (overflowEntitlements.length > 0) {
+        await commitOverflowDividendEntitlements(overflowEntitlements);
+      }
 
       // 4. BALANCE_UPDATED -> COMPLETED (Instant Zustand + Cross-Node Event Broadcast)
       const nowIso = new Date().toISOString();
@@ -2205,6 +2349,14 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
             updatedAt: serverTimestamp(),
           });
         }
+        const posId = `${order.symbol}_${uid}`;
+        batch.set(doc(db, 'sharePositions', posId), {
+          id: posId,
+          symbol: order.symbol,
+          ownerUid: uid,
+          quantity: nextShares,
+          updatedAt: serverTimestamp(),
+        });
       }
       let nextBookRecord: OrderBookRecord | null = null;
       if (company) {
@@ -2481,42 +2633,241 @@ export const useExchangeStore = create<ExchangeState>((set, get) => ({
   },
 
   claimShareholderDividends: async (symbol) => {
-    const { account, holdings, companies, isAuthenticated, pushToast } = get();
+    const {
+      holdings,
+      companies,
+      dividendEntitlements,
+      dividendClaims,
+      isAuthenticated,
+      pushToast,
+    } = get();
     if (!isAuthenticated || !auth.currentUser) return false;
+    const uid = auth.currentUser.uid;
     const holding = holdings.find((h) => h.symbol === symbol);
     const company = companies.find((c) => c.symbol === symbol);
-    if (!holding || !company) return false;
+    if (!company && !holding) return false;
 
-    const elapsed = Date.now() - new Date(holding.lastDividendClaimAt).getTime();
-    if (elapsed < BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS) {
-      pushToast({ type: 'info', title: 'Dividend Epoch Locked', message: `${symbol} rewards unlock every 24 hours.` });
+    const summary = summarizeSymbolDividends({
+      symbol,
+      userUid: uid,
+      holding,
+      entitlements: dividendEntitlements,
+      claims: dividendClaims,
+    });
+
+    if (summary.totalClaimableKsh <= 0) {
+      pushToast({
+        type: 'info',
+        title: 'No New Dividends Available',
+        message: `${symbol} dividends are only generated from 30% of new share trading revenue.`,
+      });
       return false;
     }
 
-    const ownershipRatio = company.circulatingSupply > 0 ? holding.quantity / company.circulatingSupply : 0;
-    const poolReward = Number((company.dividendPoolKsh * ownershipRatio * 0.05).toFixed(2));
-    const reward = Number((holding.unclaimedDividendsKsh + Math.max(poolReward, holding.quantity * 0.08)).toFixed(2));
-    if (reward <= 0) return false;
+    let remainingAcrossSymbol = new Decimal(summary.totalClaimableKsh);
+    let totalClaimedNow = new Decimal(0);
 
-    const uid = auth.currentUser.uid;
-    const nextBal = Number((account.kshBalance + reward).toFixed(2));
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'users', uid), { kshBalance: nextBal, updatedAt: serverTimestamp() });
-      batch.update(doc(db, 'users', uid, 'holdings', symbol), {
-        unclaimedDividendsKsh: 0,
-        lastDividendClaimAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
+      // Process database-backed dividend entitlements in chunks of 3 per transaction (strictly under Firestore's 20-lookup limit)
+      const entList = summary.unclaimedEntitlements;
+      for (let idx = 0; idx < entList.length; idx += 3) {
+        const chunk = entList.slice(idx, idx + 3);
+        const chunkClaimed = await runTransaction(db, async (tx) => {
+          const userRef = doc(db, 'users', uid);
+          const compRef = doc(db, 'companies', symbol);
+          const holdRef = doc(db, 'users', uid, 'holdings', symbol);
+
+          const [userSnap, compSnap, holdSnap] = await Promise.all([
+            tx.get(userRef),
+            tx.get(compRef),
+            tx.get(holdRef),
+          ]);
+          if (!userSnap.exists()) return 0;
+
+          const chunkReads = await Promise.all(
+            chunk.map(async (ent) => {
+              const poolRef = doc(db, 'dividendPools', ent.poolId);
+              const entRef = doc(db, 'dividendEntitlements', ent.id);
+              const claimId = `divclaim-${ent.poolId}-${uid}`;
+              const claimRef = doc(db, 'dividendClaims', claimId);
+              const [poolSnap, entSnap, claimSnap] = await Promise.all([
+                tx.get(poolRef),
+                tx.get(entRef),
+                tx.get(claimRef),
+              ]);
+              return { ent, poolRef, entRef, claimId, claimRef, poolSnap, entSnap, claimSnap };
+            }),
+          );
+
+          let batchClaimDec = new Decimal(0);
+          let runningRemaining = remainingAcrossSymbol;
+
+          for (const item of chunkReads) {
+            if (!item.poolSnap.exists() || !item.entSnap.exists() || item.claimSnap.exists()) {
+              continue;
+            }
+            const entData = item.entSnap.data();
+            const poolData = item.poolSnap.data();
+            if (Boolean(entData.claimed)) continue;
+
+            const entitledAmt = new Decimal(Number(entData.entitledAmountKsh ?? 0));
+            const poolRemaining = new Decimal(Number(poolData.remainingPoolKsh ?? 0));
+            const poolClaimed = new Decimal(Number(poolData.claimedPoolKsh ?? 0));
+            const claimAmtDec = Decimal.min(entitledAmt, poolRemaining).toDecimalPlaces(6);
+            if (claimAmtDec.lte(0)) continue;
+
+            const claimAmt = claimAmtDec.toNumber();
+            runningRemaining = Decimal.max(0, runningRemaining.minus(claimAmtDec));
+            const remainingAfterNum = runningRemaining.toDecimalPlaces(4).toNumber();
+
+            const nextPoolRemaining = Math.max(
+              0,
+              poolRemaining.minus(claimAmtDec).toDecimalPlaces(6).toNumber(),
+            );
+            const nextPoolClaimed = poolClaimed.plus(claimAmtDec).toDecimalPlaces(6).toNumber();
+
+            tx.update(item.entRef, {
+              claimed: true,
+              claimedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            tx.set(item.claimRef, {
+              id: item.claimId,
+              poolId: item.ent.poolId,
+              sourceTradeId: item.ent.sourceTradeId,
+              symbol,
+              userUid: uid,
+              revenueSource: item.ent.revenueSource,
+              poolGeneratedAt: item.ent.poolGeneratedAt,
+              sharesOwnedAtPool: item.ent.sharesOwnedAtPool,
+              issuedSharesSnapshot: item.ent.issuedSharesSnapshot,
+              ownershipPct: item.ent.ownershipPct,
+              claimedAmountKsh: claimAmt,
+              remainingUnclaimedAfterKsh: remainingAfterNum,
+              claimedAt: serverTimestamp(),
+            });
+            tx.update(item.poolRef, {
+              remainingPoolKsh: nextPoolRemaining,
+              claimedPoolKsh: nextPoolClaimed,
+              updatedAt: serverTimestamp(),
+            });
+
+            batchClaimDec = batchClaimDec.plus(claimAmtDec);
+          }
+
+          if (batchClaimDec.lte(0)) return 0;
+
+          const curBal = Number(userSnap.data().kshBalance ?? 0);
+          const nextBal = new Decimal(curBal).plus(batchClaimDec).toDecimalPlaces(4).toNumber();
+          tx.update(userRef, { kshBalance: nextBal, updatedAt: serverTimestamp() });
+
+          if (compSnap.exists()) {
+            const curPool = Number(compSnap.data().dividendPoolKsh ?? 0);
+            const nextPool = Math.max(
+              0,
+              new Decimal(curPool).minus(batchClaimDec).toDecimalPlaces(6).toNumber(),
+            );
+            tx.update(compRef, { dividendPoolKsh: nextPool, updatedAt: serverTimestamp() });
+          }
+
+          if (holdSnap.exists()) {
+            tx.update(holdRef, {
+              lastDividendClaimAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          remainingAcrossSymbol = runningRemaining;
+          return batchClaimDec.toNumber();
+        });
+
+        totalClaimedNow = totalClaimedNow.plus(chunkClaimed);
+      }
+
+      // One-time claim drain for any pre-fix legacy holding.unclaimedDividendsKsh
+      if (summary.legacyUnclaimedKsh > 0) {
+        const legacyClaimed = await runTransaction(db, async (tx) => {
+          const userRef = doc(db, 'users', uid);
+          const holdRef = doc(db, 'users', uid, 'holdings', symbol);
+          const compRef = doc(db, 'companies', symbol);
+          const legacyPoolId = `legacy-${symbol}`;
+          const claimId = `divclaim-${legacyPoolId}-${uid}`;
+          const claimRef = doc(db, 'dividendClaims', claimId);
+
+          const [userSnap, holdSnap, compSnap, claimSnap] = await Promise.all([
+            tx.get(userRef),
+            tx.get(holdRef),
+            tx.get(compRef),
+            tx.get(claimRef),
+          ]);
+          if (!userSnap.exists() || !holdSnap.exists() || claimSnap.exists()) return 0;
+
+          const legacyAmt = new Decimal(Number(holdSnap.data().unclaimedDividendsKsh ?? 0))
+            .toDecimalPlaces(4);
+          if (legacyAmt.lte(0)) return 0;
+
+          const issuedSnapshot = compSnap.exists()
+            ? Number(compSnap.data().totalSupply ?? compSnap.data().circulatingSupply ?? 1)
+            : 1;
+          const heldQty = Number(holdSnap.data().quantity ?? 0);
+          const pct = issuedSnapshot > 0 ? Number(((heldQty / issuedSnapshot) * 100).toFixed(4)) : 0;
+
+          tx.update(userRef, {
+            kshBalance: new Decimal(Number(userSnap.data().kshBalance ?? 0))
+              .plus(legacyAmt)
+              .toDecimalPlaces(4)
+              .toNumber(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(holdRef, {
+            unclaimedDividendsKsh: 0,
+            lastDividendClaimAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(claimRef, {
+            id: claimId,
+            poolId: legacyPoolId,
+            sourceTradeId: legacyPoolId,
+            symbol,
+            userUid: uid,
+            revenueSource: 'Prior Unclaimed Swap Balance',
+            poolGeneratedAt: new Date(holdSnap.data().updatedAt?.toMillis?.() ?? Date.now()).toISOString(),
+            sharesOwnedAtPool: heldQty,
+            issuedSharesSnapshot: Math.max(1, issuedSnapshot),
+            ownershipPct: Math.min(100, pct),
+            claimedAmountKsh: legacyAmt.toNumber(),
+            remainingUnclaimedAfterKsh: 0,
+            claimedAt: serverTimestamp(),
+          });
+          return legacyAmt.toNumber();
+        });
+        totalClaimedNow = totalClaimedNow.plus(legacyClaimed);
+      }
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/holdings/${symbol}`);
+      handleFirestoreError(err, OperationType.WRITE, `dividendClaims/${symbol}`);
+      return false;
     }
 
+    const finalClaimed = totalClaimedNow.toDecimalPlaces(4).toNumber();
+    if (finalClaimed <= 0) {
+      pushToast({
+        type: 'info',
+        title: 'Already Claimed',
+        message: `All generated dividends for ${symbol} have already been claimed.`,
+      });
+      return false;
+    }
+
+    tradingEventBus.publish(
+      'balance.updated',
+      symbol,
+      `Claimed KSH ${finalClaimed.toLocaleString()} ${symbol} dividends`,
+      { symbol, claimedKsh: finalClaimed },
+    );
     pushToast({
       type: 'success',
       title: `${symbol} Dividends Claimed`,
-      message: `Credited KSH ${reward.toLocaleString()} to your Main Wallet.`,
+      message: `Credited KSH ${finalClaimed.toLocaleString()} to your Main Wallet. Remaining claimable balance: KSH 0.00.`,
     });
     return true;
   },
@@ -3100,4 +3451,142 @@ async function updateDocOrSetDispute(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+}
+
+async function fetchLiveSymbolSharePositions(
+  symbol: string,
+  currentUserUid: string,
+  fallbackPositions: SharePosition[],
+): Promise<SharePosition[]> {
+  let list: SharePosition[];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'sharePositions'), where('symbol', '==', symbol), limit(200)),
+    );
+    list = snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id ?? d.id),
+          symbol: String(data.symbol ?? symbol),
+          ownerUid: String(data.ownerUid ?? ''),
+          quantity: Number(data.quantity ?? 0),
+          updatedAt: '',
+        };
+      })
+      .filter((p) => p.quantity > 0);
+  } catch {
+    list = fallbackPositions.filter((p) => p.symbol === symbol && p.quantity > 0);
+  }
+
+  // Prioritize the current user first so their pre-trade entitlement stays inside the main atomic batch
+  return list.sort((a, b) => {
+    if (a.ownerUid === currentUserUid) return -1;
+    if (b.ownerUid === currentUserUid) return 1;
+    return b.quantity - a.quantity;
+  });
+}
+
+interface PendingOverflowEntitlement {
+  id: string;
+  payload: Record<string, unknown>;
+}
+
+function stageTradeDividendDistributions(params: {
+  mainBatch: WriteBatch;
+  tradeEvents: Array<{ tradeId: string; revenueSource: string; feeKsh: number }>;
+  symbol: string;
+  issuedSharesSnapshot: number;
+  holders: SharePosition[];
+  maxMainBatchEntitlements: number;
+}): PendingOverflowEntitlement[] {
+  const {
+    mainBatch,
+    tradeEvents,
+    symbol,
+    issuedSharesSnapshot,
+    holders,
+    maxMainBatchEntitlements,
+  } = params;
+
+  const overflow: PendingOverflowEntitlement[] = [];
+  let mainEntitlementCount = 0;
+  const generatedIso = new Date().toISOString();
+
+  for (const ev of tradeEvents) {
+    if (ev.feeKsh <= 0) continue;
+    const split = splitTradingRevenue(ev.feeKsh);
+    if (split.shareholderPoolKsh <= 0) continue;
+
+    const poolId = `divpool-${ev.tradeId}`;
+    mainBatch.set(doc(db, 'dividendPools', poolId), {
+      id: poolId,
+      sourceTradeId: ev.tradeId,
+      symbol,
+      revenueSource: ev.revenueSource.slice(0, 60),
+      totalRevenueKsh: split.totalRevenueKsh,
+      platformAllocationKsh: split.platformAllocationKsh,
+      shareholderPoolKsh: split.shareholderPoolKsh,
+      issuedSharesSnapshot: Math.max(1, issuedSharesSnapshot),
+      remainingPoolKsh: split.shareholderPoolKsh,
+      claimedPoolKsh: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const holder of holders) {
+      if (holder.quantity <= 0) continue;
+      const alloc = computeShareholderDividend({
+        shareholderPoolKsh: split.shareholderPoolKsh,
+        sharesOwnedAtPool: holder.quantity,
+        issuedSharesSnapshot: Math.max(1, issuedSharesSnapshot),
+      });
+      if (alloc.entitledAmountKsh <= 0) continue;
+
+      const entId = `${poolId}_${holder.ownerUid}`;
+      const entPayload: Record<string, unknown> = {
+        id: entId,
+        poolId,
+        sourceTradeId: ev.tradeId,
+        symbol,
+        userUid: holder.ownerUid,
+        revenueSource: ev.revenueSource.slice(0, 60),
+        sharesOwnedAtPool: holder.quantity,
+        issuedSharesSnapshot: Math.max(1, issuedSharesSnapshot),
+        ownershipPct: alloc.ownershipPct,
+        entitledAmountKsh: alloc.entitledAmountKsh,
+        claimed: false,
+        poolGeneratedAt: generatedIso,
+        claimedAt: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (mainEntitlementCount < maxMainBatchEntitlements) {
+        mainBatch.set(doc(db, 'dividendEntitlements', entId), entPayload);
+        mainEntitlementCount += 1;
+      } else {
+        overflow.push({ id: entId, payload: entPayload });
+      }
+    }
+  }
+
+  return overflow;
+}
+
+async function commitOverflowDividendEntitlements(
+  items: PendingOverflowEntitlement[],
+): Promise<void> {
+  for (let i = 0; i < items.length; i += 6) {
+    const chunk = items.slice(i, i + 6);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      batch.set(doc(db, 'dividendEntitlements', item.id), {
+        ...item.payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
 }

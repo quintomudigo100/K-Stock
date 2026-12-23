@@ -76,6 +76,10 @@ function ExchangeAppShell() {
     setWalletTransfers,
     setTreasury,
     setFeeConfig,
+    setSharePositions,
+    setDividendPools,
+    setDividendEntitlements,
+    setDividendClaims,
     companies,
     notifications,
     toasts,
@@ -152,6 +156,10 @@ function ExchangeAppShell() {
             onWalletTransfers: setWalletTransfers,
             onTreasury: setTreasury,
             onFeeConfig: setFeeConfig,
+            onSharePositions: setSharePositions,
+            onDividendPools: setDividendPools,
+            onDividendEntitlements: setDividendEntitlements,
+            onDividendClaims: setDividendClaims,
           },
         );
       } catch (err) {
@@ -184,6 +192,10 @@ function ExchangeAppShell() {
     setWalletTransfers,
     setTreasury,
     setFeeConfig,
+    setSharePositions,
+    setDividendPools,
+    setDividendEntitlements,
+    setDividendClaims,
   ]);
 
   const handleAuthAction = async () => {

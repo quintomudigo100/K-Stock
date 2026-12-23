@@ -1,151 +1,552 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Clock } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import Decimal from 'decimal.js';
+import { ArrowUpRight, CheckCircle2, Coins, History, Percent, ShieldCheck, TrendingUp } from 'lucide-react';
 import { CompanyAvatar } from '../components/CompanyAvatar';
+import { summarizeSymbolDividends } from '../engines/dividendEngine';
 import { useExchangeStore } from '../store/useExchangeStore';
-import { BLUEPRINT_CONSTRAINTS } from '../types/exchange';
-import { formatCountdown, formatKsh } from '../utils/formatters';
+import { formatDateTime, formatKsh } from '../utils/formatters';
+
+interface DividendLedgerRow {
+  id: string;
+  symbol: string;
+  generatedAt: string;
+  revenueSource: string;
+  sharesOwnedAtPool: number;
+  issuedSharesSnapshot: number;
+  ownershipPct: number;
+  dividendAmountKsh: number;
+  claimDate: string | null;
+  remainingUnclaimedKsh: number;
+  status: 'Claimed' | 'Unclaimed';
+}
 
 export function ShareholderPage() {
-  const { holdings, companies, claimShareholderDividends } = useExchangeStore();
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [claimingSymbol, setClaimingSymbol] = useState<string | null>(null);
+  const {
+    account,
+    holdings,
+    companies,
+    dividendPools,
+    dividendEntitlements,
+    dividendClaims,
+    claimShareholderDividends,
+  } = useExchangeStore();
 
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
+  const [claimingSymbol, setClaimingSymbol] = useState<string | null>(null);
+  const [symbolFilter, setSymbolFilter] = useState<string>('ALL');
+
+  const userUid = account.uid;
 
   const shareholderPositions = useMemo(() => {
-    return holdings
-      .filter((h) => h.quantity > 0)
-      .map((h) => {
-        const company = companies.find((c) => c.symbol === h.symbol);
-        const currentValue = (company?.currentPrice ?? h.avgCostKsh) * h.quantity;
-        const ownershipRatio =
-          company && company.circulatingSupply > 0 ? h.quantity / company.circulatingSupply : 0;
-        const poolBonus = company ? company.dividendPoolKsh * ownershipRatio * 0.05 : 0;
-        const expectedReward = Number(
-          (h.unclaimedDividendsKsh + Math.max(poolBonus, h.quantity * 0.08)).toFixed(2),
+    const ownedSymbols = new Set<string>();
+    holdings.filter((h) => h.quantity > 0).forEach((h) => ownedSymbols.add(h.symbol));
+    dividendEntitlements
+      .filter((e) => e.userUid === userUid && !e.claimed)
+      .forEach((e) => ownedSymbols.add(e.symbol));
+    dividendClaims
+      .filter((c) => c.userUid === userUid)
+      .forEach((c) => ownedSymbols.add(c.symbol));
+
+    return Array.from(ownedSymbols)
+      .map((symbol) => {
+        const holding = holdings.find((h) => h.symbol === symbol);
+        const company = companies.find((c) => c.symbol === symbol);
+        const qty = holding?.quantity ?? 0;
+        const issuedShares =
+          company && (company.totalSupply > 0 || company.circulatingSupply > 0)
+            ? company.totalSupply > 0
+              ? company.totalSupply
+              : company.circulatingSupply
+            : 0;
+        const ownershipPct =
+          qty > 0 && issuedShares > 0
+            ? new Decimal(qty).div(issuedShares).mul(100).toDecimalPlaces(4).toNumber()
+            : 0;
+        const currentValue = (company?.currentPrice ?? holding?.avgCostKsh ?? 0) * qty;
+
+        const summary = summarizeSymbolDividends({
+          symbol,
+          userUid,
+          holding,
+          entitlements: dividendEntitlements,
+          claims: dividendClaims,
+        });
+
+        const symbolPools = dividendPools.filter((p) => p.symbol === symbol);
+        const totalPoolGeneratedKsh = symbolPools.reduce(
+          (acc, p) => acc.plus(p.shareholderPoolKsh),
+          new Decimal(0),
         );
-        const lastClaimMs = new Date(h.lastDividendClaimAt).getTime();
-        const unlockRemainingMs = Math.max(
-          0,
-          lastClaimMs + BLUEPRINT_CONSTRAINTS.DIVIDEND_UNLOCK_MS - nowMs,
-        );
-        const isUnlocked = unlockRemainingMs === 0;
 
         return {
-          holding: h,
+          symbol,
+          holding,
           company,
+          qty,
+          issuedShares,
+          ownershipPct,
           currentValue,
-          expectedReward,
-          unlockRemainingMs,
-          isUnlocked,
+          summary,
+          poolEventCount: symbolPools.length,
+          totalPoolGeneratedKsh: totalPoolGeneratedKsh.toDecimalPlaces(4).toNumber(),
         };
+      })
+      .sort((a, b) => {
+        if (b.summary.totalClaimableKsh !== a.summary.totalClaimableKsh) {
+          return b.summary.totalClaimableKsh - a.summary.totalClaimableKsh;
+        }
+        return b.qty - a.qty;
       });
-  }, [holdings, companies, nowMs]);
+  }, [holdings, companies, dividendPools, dividendEntitlements, dividendClaims, userUid]);
 
-  const totalClaimable = useMemo(
+  const totalClaimableAll = useMemo(
     () =>
       shareholderPositions
-        .filter((p) => p.isUnlocked)
-        .reduce((sum, p) => sum + p.expectedReward, 0),
+        .reduce((sum, p) => sum.plus(p.summary.totalClaimableKsh), new Decimal(0))
+        .toDecimalPlaces(4)
+        .toNumber(),
     [shareholderPositions],
   );
 
+  const totalClaimedAll = useMemo(
+    () =>
+      dividendClaims
+        .filter((c) => c.userUid === userUid)
+        .reduce((sum, c) => sum.plus(c.claimedAmountKsh), new Decimal(0))
+        .toDecimalPlaces(4)
+        .toNumber(),
+    [dividendClaims, userUid],
+  );
+
+  const ledgerRows = useMemo<DividendLedgerRow[]>(() => {
+    const claimedPoolKeys = new Set(
+      dividendClaims
+        .filter((c) => c.userUid === userUid)
+        .map((c) => `${c.poolId}:${c.userUid}`),
+    );
+
+    const rows: DividendLedgerRow[] = [];
+
+    // 1. All claimed dividend receipts (immutable history)
+    for (const c of dividendClaims) {
+      if (c.userUid !== userUid) continue;
+      if (symbolFilter !== 'ALL' && c.symbol !== symbolFilter) continue;
+      rows.push({
+        id: `claim-${c.id}`,
+        symbol: c.symbol,
+        generatedAt: c.poolGeneratedAt,
+        revenueSource: c.revenueSource,
+        sharesOwnedAtPool: c.sharesOwnedAtPool,
+        issuedSharesSnapshot: c.issuedSharesSnapshot,
+        ownershipPct: c.ownershipPct,
+        dividendAmountKsh: c.claimedAmountKsh,
+        claimDate: c.claimedAt,
+        remainingUnclaimedKsh: c.remainingUnclaimedAfterKsh,
+        status: 'Claimed',
+      });
+    }
+
+    // 2. Active unclaimed entitlements generated by real trading revenue
+    for (const e of dividendEntitlements) {
+      if (e.userUid !== userUid || e.claimed) continue;
+      if (claimedPoolKeys.has(`${e.poolId}:${e.userUid}`)) continue;
+      if (symbolFilter !== 'ALL' && e.symbol !== symbolFilter) continue;
+      rows.push({
+        id: `ent-${e.id}`,
+        symbol: e.symbol,
+        generatedAt: e.poolGeneratedAt,
+        revenueSource: e.revenueSource,
+        sharesOwnedAtPool: e.sharesOwnedAtPool,
+        issuedSharesSnapshot: e.issuedSharesSnapshot,
+        ownershipPct: e.ownershipPct,
+        dividendAmountKsh: e.entitledAmountKsh,
+        claimDate: null,
+        remainingUnclaimedKsh: e.entitledAmountKsh,
+        status: 'Unclaimed',
+      });
+    }
+
+    // 3. One-time pre-fix legacy unclaimed balance (if present & not yet claimed)
+    for (const pos of shareholderPositions) {
+      if (pos.summary.legacyUnclaimedKsh <= 0) continue;
+      if (symbolFilter !== 'ALL' && pos.symbol !== symbolFilter) continue;
+      rows.push({
+        id: `legacy-${pos.symbol}`,
+        symbol: pos.symbol,
+        generatedAt: pos.holding?.updatedAt ?? new Date().toISOString(),
+        revenueSource: 'Prior Unclaimed Swap Balance',
+        sharesOwnedAtPool: pos.qty,
+        issuedSharesSnapshot: Math.max(1, pos.issuedShares),
+        ownershipPct: pos.ownershipPct,
+        dividendAmountKsh: pos.summary.legacyUnclaimedKsh,
+        claimDate: null,
+        remainingUnclaimedKsh: pos.summary.legacyUnclaimedKsh,
+        status: 'Unclaimed',
+      });
+    }
+
+    return rows.sort((a, b) => {
+      const timeA = new Date(a.claimDate ?? a.generatedAt).getTime();
+      const timeB = new Date(b.claimDate ?? b.generatedAt).getTime();
+      return timeB - timeA;
+    });
+  }, [dividendClaims, dividendEntitlements, shareholderPositions, symbolFilter, userUid]);
+
+  const recentRevenuePools = useMemo(
+    () =>
+      dividendPools
+        .filter((p) => symbolFilter === 'ALL' || p.symbol === symbolFilter)
+        .slice(0, 12),
+    [dividendPools, symbolFilter],
+  );
+
+  const filterSymbols = useMemo(() => {
+    const set = new Set<string>();
+    shareholderPositions.forEach((p) => set.add(p.symbol));
+    dividendPools.forEach((p) => set.add(p.symbol));
+    return Array.from(set).sort();
+  }, [shareholderPositions, dividendPools]);
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-white">Shareholder Dividend Rewards</h1>
-          <p className="text-xs text-slate-400 mt-0.5">
-            30% of all AMM swap fees fund shareholder pools · Rewards unlock every 24 hours per equity position
+          <h1 className="text-xl font-bold text-white">Shareholder Revenue & Dividend Ledger</h1>
+          <p className="text-xs text-slate-400 mt-1 max-w-2xl">
+            Dividends are earned exclusively from actual share trading fees — split{' '}
+            <span className="text-slate-200 font-semibold">70% Platform Treasury</span> and{' '}
+            <span className="text-emerald-400 font-semibold">30% Shareholder Dividend Pool</span>{' '}
+            in proportion to your share ownership at each trade. Once claimed, your available balance
+            drops to KSh 0.00 until new share trading revenue arrives.
           </p>
         </div>
-        <div className="bg-[#11161F] border border-[#1E2633] rounded-md px-4 py-2 text-right">
-          <div className="text-[11px] text-slate-400">Currently Claimable</div>
-          <div className="text-lg font-mono font-bold text-emerald-400 tabular-nums">
-            {formatKsh(totalClaimable)}
+
+        <div className="flex items-center gap-2">
+          <label className="text-xs text-slate-400" htmlFor="dividend-symbol-filter">
+            Filter Stock
+          </label>
+          <select
+            id="dividend-symbol-filter"
+            value={symbolFilter}
+            onChange={(e) => setSymbolFilter(e.target.value)}
+            className="bg-[#11161F] border border-[#232B38] rounded-md px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-amber-500"
+          >
+            <option value="ALL">All Equities</option>
+            {filterSymbols.map((sym) => (
+              <option key={sym} value={sym}>
+                {sym}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Top KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-4">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Available to Claim Now</span>
+            <Coins className="w-4 h-4 text-emerald-400" />
+          </div>
+          <div className="text-xl font-mono font-bold text-emerald-400 tabular-nums mt-1.5">
+            {formatKsh(totalClaimableAll)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            {totalClaimableAll > 0 ? 'Backed by settled trade fee pools' : 'All accrued dividends claimed'}
+          </div>
+        </div>
+
+        <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-4">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Total Claimed All-Time</span>
+            <CheckCircle2 className="w-4 h-4 text-amber-400" />
+          </div>
+          <div className="text-xl font-mono font-bold text-white tabular-nums mt-1.5">
+            {formatKsh(totalClaimedAll)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            {dividendClaims.filter((c) => c.userUid === userUid).length} completed claim receipts
+          </div>
+        </div>
+
+        <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-4">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Revenue Sharing Split</span>
+            <Percent className="w-4 h-4 text-sky-400" />
+          </div>
+          <div className="text-xl font-mono font-bold text-white tabular-nums mt-1.5">
+            70% / 30%
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            70% Platform · 30% Shareholders
+          </div>
+        </div>
+
+        <div className="bg-[#11161F] border border-[#1E2633] rounded-lg p-4">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Active Equity Positions</span>
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+          </div>
+          <div className="text-xl font-mono font-bold text-white tabular-nums mt-1.5">
+            {shareholderPositions.filter((p) => p.qty > 0).length}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            Proportional snapshot per trade
           </div>
         </div>
       </div>
 
+      {/* Equity Shareholder Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {shareholderPositions.length === 0 ? (
           <div className="md:col-span-2 bg-[#11161F] border border-[#1E2633] rounded-lg p-10 text-center text-sm text-slate-400">
-            Acquire Kenyan company shares via Spot Trading or AMM Swap to earn 24-hour shareholder dividends.
+            Hold Kenyan company shares to earn 30% of share trading fees (AMM swaps, spot trades, and CLOB matches)
+            proportional to your share ownership.
           </div>
         ) : (
-          shareholderPositions.map(
-            ({ holding, company, currentValue, expectedReward, unlockRemainingMs, isUnlocked }) => (
-              <div
-                key={holding.symbol}
-                className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5 space-y-4"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <CompanyAvatar
-                      symbol={holding.symbol}
-                      name={company?.name ?? holding.symbol}
-                      logoUrl={company?.logoUrl}
-                    />
-                    <div>
-                      <div className="font-semibold text-white">
-                        {company?.name ?? holding.symbol}{' '}
-                        <span className="font-mono text-xs text-amber-400 ml-1">{holding.symbol}</span>
-                      </div>
-                      <div className="text-xs text-slate-500 font-mono">
-                        {holding.quantity.toLocaleString()} shares owned
-                      </div>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-xs text-slate-400">Position Value</div>
-                    <div className="font-mono font-semibold text-white">{formatKsh(currentValue)}</div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[#1E2633] text-xs font-mono">
-                  <div>
-                    <div className="text-slate-500 font-sans">Expected Dividend Payout</div>
-                    <div className="text-base font-bold text-emerald-400 mt-0.5">{formatKsh(expectedReward)}</div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500 font-sans">24h Unlock Window</div>
-                    <div className="text-sm text-slate-200 mt-0.5 flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-amber-400" />
-                      {formatCountdown(unlockRemainingMs)}
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={!isUnlocked || claimingSymbol === holding.symbol}
-                  onClick={async () => {
-                    setClaimingSymbol(holding.symbol);
-                    try {
-                      await claimShareholderDividends(holding.symbol);
-                    } finally {
-                      setClaimingSymbol(null);
-                    }
-                  }}
-                  className={`w-full py-2.5 px-4 rounded-md text-sm font-semibold transition-colors ${
-                    isUnlocked
-                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                      : 'bg-[#161D27] text-slate-500 border border-[#232B38] cursor-not-allowed'
-                  }`}
+          shareholderPositions
+            .filter((p) => symbolFilter === 'ALL' || p.symbol === symbolFilter)
+            .map(({ symbol, company, qty, issuedShares, ownershipPct, currentValue, summary, poolEventCount }) => {
+              const hasClaimable = summary.totalClaimableKsh > 0;
+              return (
+                <div
+                  key={symbol}
+                  className="bg-[#11161F] border border-[#1E2633] rounded-lg p-5 space-y-4"
                 >
-                  {claimingSymbol === holding.symbol
-                    ? 'Crediting Main Wallet...'
-                    : isUnlocked
-                      ? `Claim ${formatKsh(expectedReward)} Dividends`
-                      : `Locked (${formatCountdown(unlockRemainingMs)})`}
-                </button>
-              </div>
-            ),
-          )
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <CompanyAvatar
+                        symbol={symbol}
+                        name={company?.name ?? symbol}
+                        logoUrl={company?.logoUrl}
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          {company?.name ?? symbol}{' '}
+                          <span className="font-mono text-xs text-amber-400 ml-1">{symbol}</span>
+                        </div>
+                        <div className="text-xs text-slate-400 font-mono">
+                          {qty.toLocaleString()} / {issuedShares > 0 ? issuedShares.toLocaleString() : '—'} shares (
+                          {ownershipPct.toFixed(4)}%)
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="text-xs text-slate-400">Equity Value</div>
+                      <div className="font-mono font-semibold text-white tabular-nums">
+                        {formatKsh(currentValue)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3 pt-3 border-t border-[#1E2633] text-xs font-mono">
+                    <div>
+                      <div className="text-slate-500 font-sans">Available Claim</div>
+                      <div
+                        className={`text-sm font-bold mt-0.5 tabular-nums ${
+                          hasClaimable ? 'text-emerald-400' : 'text-slate-400'
+                        }`}
+                      >
+                        {formatKsh(summary.totalClaimableKsh)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 font-sans">Claimed Total</div>
+                      <div className="text-sm font-semibold text-white mt-0.5 tabular-nums">
+                        {formatKsh(summary.totalClaimedAllTimeKsh)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 font-sans">Pool Unclaimed</div>
+                      <div className="text-sm text-slate-300 mt-0.5 tabular-nums">
+                        {formatKsh(company?.dividendPoolKsh ?? 0)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 bg-[#0B0F15] border border-[#1A212C] rounded px-3 py-2">
+                    <span>
+                      {summary.unclaimedEntitlements.length > 0
+                        ? `${summary.unclaimedEntitlements.length} unclaimed trade revenue ${
+                            summary.unclaimedEntitlements.length === 1 ? 'distribution' : 'distributions'
+                          }`
+                        : poolEventCount > 0
+                          ? `${poolEventCount} trade fee pool(s) tracked · Wait for next trade revenue`
+                          : 'Waiting for share trading activity to generate fee pools'}
+                    </span>
+                    <span className="font-mono text-slate-300">30% Pool</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!hasClaimable || claimingSymbol === symbol}
+                    onClick={async () => {
+                      setClaimingSymbol(symbol);
+                      try {
+                        await claimShareholderDividends(symbol);
+                      } finally {
+                        setClaimingSymbol(null);
+                      }
+                    }}
+                    className={`w-full py-2.5 px-4 rounded-md text-sm font-semibold transition-colors flex items-center justify-center gap-2 ${
+                      hasClaimable
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                        : 'bg-[#161D27] text-slate-500 border border-[#232B38] cursor-not-allowed'
+                    }`}
+                  >
+                    {claimingSymbol === symbol ? (
+                      'Crediting Main Wallet...'
+                    ) : hasClaimable ? (
+                      <>
+                        <span>Claim {formatKsh(summary.totalClaimableKsh)}</span>
+                        <ArrowUpRight className="w-4 h-4" />
+                      </>
+                    ) : (
+                      'No Unclaimed Dividends (KSh 0.00)'
+                    )}
+                  </button>
+                </div>
+              );
+            })
         )}
+      </div>
+
+      {/* Dividend & Claim Transaction History */}
+      <div className="bg-[#11161F] border border-[#1E2633] rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#1E2633] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <History className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold text-white">Dividend Transaction History</h2>
+          </div>
+          <span className="text-xs text-slate-400 font-mono">
+            {ledgerRows.length} {ledgerRows.length === 1 ? 'record' : 'records'}
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#0B0F15] text-slate-400 border-b border-[#1E2633]">
+              <tr>
+                <th className="py-3 px-4 font-medium">Dividend Generated Date</th>
+                <th className="py-3 px-4 font-medium">Stock & Revenue Source</th>
+                <th className="py-3 px-4 font-medium text-right">Ownership Snapshot</th>
+                <th className="py-3 px-4 font-medium text-right">Dividend Amount</th>
+                <th className="py-3 px-4 font-medium">Claim Date</th>
+                <th className="py-3 px-4 font-medium text-right">Remaining Unclaimed</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A212C]">
+              {ledgerRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    No dividend entitlements or claims recorded yet. Dividends are created when share trades generate fees.
+                  </td>
+                </tr>
+              ) : (
+                ledgerRows.map((row) => (
+                  <tr key={row.id} className="hover:bg-[#151C28]/60">
+                    <td className="py-3 px-4 font-mono text-slate-300 whitespace-nowrap">
+                      {formatDateTime(row.generatedAt)}
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-amber-400">{row.symbol}</span>
+                        <span className="text-slate-200">{row.revenueSource}</span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                      {row.sharesOwnedAtPool.toLocaleString()} ({row.ownershipPct.toFixed(4)}%)
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-400 tabular-nums whitespace-nowrap">
+                      {formatKsh(row.dividendAmountKsh)}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      {row.status === 'Claimed' && row.claimDate ? (
+                        <span className="font-mono text-slate-200">{formatDateTime(row.claimDate)}</span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-amber-400 font-medium">
+                          Unclaimed · Ready
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      <span
+                        className={
+                          row.remainingUnclaimedKsh > 0 ? 'text-amber-400 font-semibold' : 'text-slate-500'
+                        }
+                      >
+                        {formatKsh(row.remainingUnclaimedKsh)}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Platform Revenue Pool Activity (70% Platform / 30% Shareholders) */}
+      <div className="bg-[#11161F] border border-[#1E2633] rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#1E2633] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-white">
+              Recent Share Trading Revenue Pools (70% Platform / 30% Shareholders)
+            </h2>
+          </div>
+          <span className="text-xs text-slate-400 font-mono">
+            Showing latest {recentRevenuePools.length}
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#0B0F15] text-slate-400 border-b border-[#1E2633]">
+              <tr>
+                <th className="py-3 px-4 font-medium">Generated At</th>
+                <th className="py-3 px-4 font-medium">Stock · Source</th>
+                <th className="py-3 px-4 font-medium text-right">Total Fee Revenue</th>
+                <th className="py-3 px-4 font-medium text-right">70% Platform</th>
+                <th className="py-3 px-4 font-medium text-right">30% Shareholder Pool</th>
+                <th className="py-3 px-4 font-medium text-right">Pool Remaining</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1A212C]">
+              {recentRevenuePools.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    No trading revenue pools generated yet. Execute a Swap or Spot Trade to generate a 70/30 fee split.
+                  </td>
+                </tr>
+              ) : (
+                recentRevenuePools.map((pool) => (
+                  <tr key={pool.id} className="hover:bg-[#151C28]/60">
+                    <td className="py-3 px-4 font-mono text-slate-300 whitespace-nowrap">
+                      {formatDateTime(pool.createdAt)}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span className="font-mono font-semibold text-amber-400 mr-2">{pool.symbol}</span>
+                      <span className="text-slate-200">{pool.revenueSource}</span>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-slate-200 tabular-nums whitespace-nowrap">
+                      {formatKsh(pool.totalRevenueKsh)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                      {formatKsh(pool.platformAllocationKsh)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-400 tabular-nums whitespace-nowrap">
+                      {formatKsh(pool.shareholderPoolKsh)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                      {formatKsh(pool.remainingPoolKsh)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

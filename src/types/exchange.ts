@@ -329,6 +329,63 @@ export interface WalletTransfer {
   updatedAt: string;
 }
 
+export interface SharePosition {
+  id: string;
+  symbol: string;
+  ownerUid: string;
+  quantity: number;
+  updatedAt: string;
+}
+
+export interface DividendPoolEvent {
+  id: string;
+  sourceTradeId: string;
+  symbol: string;
+  revenueSource: string;
+  totalRevenueKsh: number;
+  platformAllocationKsh: number;
+  shareholderPoolKsh: number;
+  issuedSharesSnapshot: number;
+  remainingPoolKsh: number;
+  claimedPoolKsh: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DividendEntitlement {
+  id: string;
+  poolId: string;
+  sourceTradeId: string;
+  symbol: string;
+  userUid: string;
+  revenueSource: string;
+  sharesOwnedAtPool: number;
+  issuedSharesSnapshot: number;
+  ownershipPct: number;
+  entitledAmountKsh: number;
+  claimed: boolean;
+  poolGeneratedAt: string;
+  claimedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DividendClaimRecord {
+  id: string;
+  poolId: string;
+  sourceTradeId: string;
+  symbol: string;
+  userUid: string;
+  revenueSource: string;
+  poolGeneratedAt: string;
+  sharesOwnedAtPool: number;
+  issuedSharesSnapshot: number;
+  ownershipPct: number;
+  claimedAmountKsh: number;
+  remainingUnclaimedAfterKsh: number;
+  claimedAt: string;
+}
+
 export interface NewTradeEvent {
   event: 'NEW_TRADE';
   symbol: string;
